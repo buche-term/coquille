@@ -238,7 +238,7 @@ impl Router {
             self.emit_down(json!({ "type": "close", "stream": "data" }));
         }
         if let Some(up) = self.upstream() {
-            up.from_downstream(json!({ "type": "close", "stream": "feedback", "from": self.address() }));
+            up.on_downstream(json!({ "type": "close", "stream": "feedback", "from": self.address() }));
         }
         self.inbox.borrow_mut().clear();
     }
@@ -320,7 +320,7 @@ impl Router {
         self.delivered.set(false);
         let waiting = std::mem::take(&mut *self.inbox.borrow_mut());
         for message in waiting {
-            self.from_upstream(message);
+            self.on_upstream(message);
         }
     }
 
@@ -382,7 +382,7 @@ impl Router {
             if message.get("from").is_none() {
                 message["from"] = self.address();
             }
-            return down.from_upstream(message);
+            return down.on_upstream(message);
         }
         match kind_of(&message) {
             "component" => self.to_ui(json!({
@@ -404,13 +404,13 @@ impl Router {
             if message.get("from").is_none() {
                 message["from"] = self.address();
             }
-            up.from_downstream(message);
+            up.on_downstream(message);
         }
     }
 
     /// Data from the stage before: delivered as the claimant asked (see its
     /// ack), held until there is one.
-    fn from_upstream(&self, message: Value) {
+    fn on_upstream(&self, message: Value) {
         let claimant = self.claimant.borrow();
         let Some(c) = claimant.as_ref() else {
             drop(claimant);
@@ -473,7 +473,7 @@ impl Router {
 
     /// Feedback from the stage after (or from the terminal: see feedback):
     /// to the claimant, or around it.
-    fn from_downstream(&self, message: Value) {
+    fn on_downstream(&self, message: Value) {
         let claimant = self.claimant.borrow();
         let Some(c) = claimant.as_ref() else { return };
         // (`close feedback` is for whoever is there.)
@@ -502,13 +502,13 @@ impl Router {
                     if let Some(seq) = msg.get("seq") {
                         out["seq"] = seq.clone();
                     }
-                    self.from_downstream(out);
+                    self.on_downstream(out);
                 }
             }
             // What the page reports: a component that failed.
             Some("data") => {
                 if let Some(data) = msg.get("data").filter(|d| d.get("type") == Some(&json!("ui_error"))) {
-                    self.from_downstream(data.clone());
+                    self.on_downstream(data.clone());
                 }
             }
             _ => {}
