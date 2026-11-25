@@ -32,8 +32,7 @@ use crate::process::{OpenMode, Redirect};
 use crate::shell::Shell;
 use crate::util::{home, user_home};
 
-static ENV_VAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
+static ENV_VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
 
 /// Expand `$NAME` and `${NAME}` in `text` by `lookup` (unset: empty).
 pub fn expand_env_vars(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
@@ -153,8 +152,16 @@ fn split_on_ifs(result: &str, ifs: Option<&str>) -> (Vec<String>, bool, bool) {
     if spaces.is_empty() {
         return (vec![result.to_owned()], false, false);
     }
-    let fields = result.split(spaces.as_slice()).filter(|f| !f.is_empty()).map(str::to_owned).collect();
-    (fields, result.starts_with(spaces.as_slice()), result.ends_with(spaces.as_slice()))
+    let fields = result
+        .split(spaces.as_slice())
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (
+        fields,
+        result.starts_with(spaces.as_slice()),
+        result.ends_with(spaces.as_slice()),
+    )
 }
 
 /// A piece of a word being expanded, and whether it may be globbed (it is
@@ -218,7 +225,10 @@ impl Fields {
 /// characters. (`**.ext` stands for `**/*.ext`, so that `**` goes down the
 /// directories.)
 fn glob_pattern(field: &[Segment]) -> Option<String> {
-    if !field.iter().any(|(text, globbable)| *globbable && text.contains(['*', '?', '['])) {
+    if !field
+        .iter()
+        .any(|(text, globbable)| *globbable && text.contains(['*', '?', '[']))
+    {
         return None;
     }
     let mut pattern = String::new();
@@ -243,7 +253,10 @@ fn glob_pattern(field: &[Segment]) -> Option<String> {
 /// Glob-expand a word (if it has glob characters and matches anything).
 fn glob_field(field: Vec<Segment>) -> Vec<String> {
     if let Some(pattern) = glob_pattern(&field) {
-        let options = glob::MatchOptions { require_literal_leading_dot: true, ..Default::default() };
+        let options = glob::MatchOptions {
+            require_literal_leading_dot: true,
+            ..Default::default()
+        };
         if let Ok(paths) = glob::glob_with(&pattern, options) {
             let matches: Vec<String> = paths.flatten().map(|p| p.to_string_lossy().into_owned()).collect();
             if !matches.is_empty() {
@@ -266,7 +279,8 @@ impl Shell {
     /// assignment's value, or a parameter's default).
     pub(crate) async fn expand_string(self: &Rc<Self>, word: &str) -> Result<String> {
         let mut fields = Fields::default();
-        self.expand_pieces(&parse_word(word)?, false, false, &mut fields).await?;
+        self.expand_pieces(&parse_word(word)?, false, false, &mut fields)
+            .await?;
         let text = fields.finish().into_iter().flatten().map(|(text, _)| text);
         Ok(text.collect())
     }
@@ -313,7 +327,9 @@ impl Shell {
 
     fn expand_tilde(&self, tilde: &TildeExpr) -> Result<String> {
         Ok(match tilde {
-            TildeExpr::Home => self.lookup("HOME").unwrap_or_else(|| home().to_string_lossy().into_owned()),
+            TildeExpr::Home => self
+                .lookup("HOME")
+                .unwrap_or_else(|| home().to_string_lossy().into_owned()),
             TildeExpr::UserHome(user) => {
                 user_home(user).map_or_else(|| format!("~{user}"), |h| h.to_string_lossy().into_owned())
             }
@@ -342,7 +358,12 @@ impl Shell {
             ParameterExpr::Parameter { parameter, indirect } => {
                 self.parameter_value(parameter, *indirect)?.unwrap_or_default()
             }
-            ParameterExpr::UseDefaultValues { parameter, indirect, test_type, default_value } => {
+            ParameterExpr::UseDefaultValues {
+                parameter,
+                indirect,
+                test_type,
+                default_value,
+            } => {
                 let value = self.parameter_value(parameter, *indirect)?;
                 if missing(&value, test_type) {
                     self.expand_string(default_value.as_deref().unwrap_or_default()).await?
@@ -350,15 +371,26 @@ impl Shell {
                     value.unwrap_or_default()
                 }
             }
-            ParameterExpr::UseAlternativeValue { parameter, indirect, test_type, alternative_value } => {
+            ParameterExpr::UseAlternativeValue {
+                parameter,
+                indirect,
+                test_type,
+                alternative_value,
+            } => {
                 let value = self.parameter_value(parameter, *indirect)?;
                 if missing(&value, test_type) {
                     String::new()
                 } else {
-                    self.expand_string(alternative_value.as_deref().unwrap_or_default()).await?
+                    self.expand_string(alternative_value.as_deref().unwrap_or_default())
+                        .await?
                 }
             }
-            ParameterExpr::IndicateErrorIfNullOrUnset { parameter, indirect, test_type, error_message } => {
+            ParameterExpr::IndicateErrorIfNullOrUnset {
+                parameter,
+                indirect,
+                test_type,
+                error_message,
+            } => {
                 let value = self.parameter_value(parameter, *indirect)?;
                 if missing(&value, test_type) {
                     let message = match error_message {
@@ -398,7 +430,11 @@ impl Shell {
                 };
                 let fd = fd.unwrap_or(default_fd);
                 match target {
-                    Target::Filename(word) => vec![Redirect::Open { fd, path: one_file(word).await?, mode }],
+                    Target::Filename(word) => vec![Redirect::Open {
+                        fd,
+                        path: one_file(word).await?,
+                        mode,
+                    }],
                     Target::Fd(from) => vec![Redirect::Dup { fd, from: *from }],
                     Target::Duplicate(word) => {
                         let target = one_file(word).await?;
@@ -407,7 +443,11 @@ impl Shell {
                             Err(_) if target == "-" => return Err(not_implemented("closing a file descriptor (>&-)")),
                             // `>&file` is `&>file`.
                             Err(_) if matches!(kind, Kind::DuplicateOutput) && fd == 1 => vec![
-                                Redirect::Open { fd: 1, path: target, mode: OpenMode::Write },
+                                Redirect::Open {
+                                    fd: 1,
+                                    path: target,
+                                    mode: OpenMode::Write,
+                                },
                                 Redirect::Dup { fd: 2, from: 1 },
                             ],
                             Err(_) => bail!("{target}: ambiguous redirect"),
@@ -418,7 +458,14 @@ impl Shell {
             }
             ast::IoRedirect::OutputAndError(word, append) => {
                 let mode = if *append { OpenMode::Append } else { OpenMode::Write };
-                vec![Redirect::Open { fd: 1, path: one_file(word).await?, mode }, Redirect::Dup { fd: 2, from: 1 }]
+                vec![
+                    Redirect::Open {
+                        fd: 1,
+                        path: one_file(word).await?,
+                        mode,
+                    },
+                    Redirect::Dup { fd: 2, from: 1 },
+                ]
             }
             ast::IoRedirect::HereDocument(..) => return Err(not_implemented("here-documents")),
             ast::IoRedirect::HereString(..) => return Err(not_implemented("here-strings")),
@@ -432,7 +479,10 @@ mod tests {
 
     #[test]
     fn splits_like_bash() {
-        assert_eq!(split_on_ifs(" a  b\n", None), (vec!["a".into(), "b".into()], true, true));
+        assert_eq!(
+            split_on_ifs(" a  b\n", None),
+            (vec!["a".into(), "b".into()], true, true)
+        );
         assert_eq!(split_on_ifs("a:b", Some(":")), (vec!["a:b".into()], false, false));
     }
 
@@ -444,7 +494,11 @@ mod tests {
         f.end();
         f.expansion(String::new(), false, Some(None));
         f.push(String::new(), false);
-        let words: Vec<String> = f.finish().into_iter().map(|w| w.into_iter().map(|s| s.0).collect()).collect();
+        let words: Vec<String> = f
+            .finish()
+            .into_iter()
+            .map(|w| w.into_iter().map(|s| s.0).collect())
+            .collect();
         assert_eq!(words, vec!["xa", "b", ""]);
     }
 
@@ -460,7 +514,10 @@ mod tests {
     fn glob_patterns() {
         assert_eq!(glob_pattern(&[("**.rs".into(), true)]).as_deref(), Some("**/*.rs"));
         assert_eq!(glob_pattern(&[("a*".into(), false)]), None);
-        assert_eq!(glob_pattern(&[("[x]".into(), false), ("*".into(), true)]).as_deref(), Some("[[]x[]]*"));
+        assert_eq!(
+            glob_pattern(&[("[x]".into(), false), ("*".into(), true)]).as_deref(),
+            Some("[[]x[]]*")
+        );
     }
 
     #[test]

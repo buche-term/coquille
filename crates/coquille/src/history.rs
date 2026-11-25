@@ -71,7 +71,11 @@ impl ShellHistory {
                 Some(HistoryEntry { id, text, dir })
             })
             .collect();
-        Self { entries, limit: usize::MAX, file_lines: lines.len() }
+        Self {
+            entries,
+            limit: usize::MAX,
+            file_lines: lines.len(),
+        }
     }
 
     /// Keep the last `limit` entries only, in the file and here: the oldest
@@ -97,7 +101,10 @@ impl ShellHistory {
         let file = history_file();
         let tmp = file.with_extension(format!("jsonl.{}.tmp", std::process::id()));
         let content: String = kept.iter().map(|l| format!("{l}\n")).collect();
-        if std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, &file)).is_ok() {
+        if std::fs::write(&tmp, content)
+            .and_then(|_| std::fs::rename(&tmp, &file))
+            .is_ok()
+        {
             self.file_lines = kept.len();
         }
     }
@@ -142,12 +149,7 @@ impl ShellHistory {
     /// containing `filter`: its text and id. Runs of consecutive identical
     /// texts count as one entry, so that navigating doesn't stop twice on
     /// the same command (ls -a; ls -l; ls -l; ls -a walks over one ls -l).
-    pub fn navigate(
-        &self,
-        direction: Direction,
-        anchor_id: Option<&str>,
-        filter: &str,
-    ) -> Option<(String, String)> {
+    pub fn navigate(&self, direction: Direction, anchor_id: Option<&str>, filter: &str) -> Option<(String, String)> {
         let relevant: Vec<&HistoryEntry> = self
             .entries
             .iter()
@@ -175,9 +177,17 @@ mod tests {
         let entries = texts
             .iter()
             .enumerate()
-            .map(|(i, t)| HistoryEntry { id: i.to_string(), text: (*t).into(), dir: None })
+            .map(|(i, t)| HistoryEntry {
+                id: i.to_string(),
+                text: (*t).into(),
+                dir: None,
+            })
             .collect();
-        ShellHistory { entries, limit: usize::MAX, file_lines: 0 }
+        ShellHistory {
+            entries,
+            limit: usize::MAX,
+            file_lines: 0,
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod process;
 mod prompt;
 pub mod protocol;
 mod requests;
+mod router;
 mod shell;
 mod trust;
 pub mod util;

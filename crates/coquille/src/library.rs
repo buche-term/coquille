@@ -96,7 +96,10 @@ pub struct VerifiedFile {
 /// Check a process's library declaration against the files, with the salt
 /// it was given: its id, and the files, by path in the library.
 pub async fn verify_library(message: &Value, salt: &str) -> anyhow::Result<(String, Vec<(String, VerifiedFile)>)> {
-    let id = message.get("id").and_then(Value::as_str).ok_or_else(|| anyhow!("library: `id` must be a string"))?;
+    let id = message
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("library: `id` must be a string"))?;
     let files = message
         .get("files")
         .and_then(Value::as_object)
@@ -111,12 +114,22 @@ pub async fn verify_library(message: &Value, salt: &str) -> anyhow::Result<(Stri
                 Some(other) => bail!("library {id}: {lib_path}: unknown encoding {other}"),
             };
             let data = if encoding == "base64" {
-                BASE64.decode(content).with_context(|| format!("library {id}: {lib_path}"))?
+                BASE64
+                    .decode(content)
+                    .with_context(|| format!("library {id}: {lib_path}"))?
             } else {
                 content.as_bytes().to_vec()
             };
             let inline = Some((content.to_owned(), encoding.to_owned()));
-            verified.push((lib_path.clone(), VerifiedFile { file: None, mimetype: mimetype.into(), data, inline }));
+            verified.push((
+                lib_path.clone(),
+                VerifiedFile {
+                    file: None,
+                    mimetype: mimetype.into(),
+                    data,
+                    inline,
+                },
+            ));
             continue;
         }
         let (Some(file), Some(mimetype), Some(proof)) = (field("file"), field("mimetype"), field("proof")) else {
@@ -134,7 +147,15 @@ pub async fn verify_library(message: &Value, salt: &str) -> anyhow::Result<(Stri
         if mac.verify_slice(&given).is_err() {
             bail!("library {id}: {lib_path}: the proof does not match {file}");
         }
-        verified.push((lib_path.clone(), VerifiedFile { file: Some(path), mimetype: mimetype.into(), data, inline: None }));
+        verified.push((
+            lib_path.clone(),
+            VerifiedFile {
+                file: Some(path),
+                mimetype: mimetype.into(),
+                data,
+                inline: None,
+            },
+        ));
     }
     Ok((id.to_owned(), verified))
 }
@@ -177,7 +198,16 @@ pub fn forward_library(
     parent_salt: Option<&str>,
 ) -> anyhow::Result<Value> {
     let mut out = Map::new();
-    for (lib_path, VerifiedFile { file, mimetype, data, inline }) in files {
+    for (
+        lib_path,
+        VerifiedFile {
+            file,
+            mimetype,
+            data,
+            inline,
+        },
+    ) in files
+    {
         let entry = match (inline, file, parent_salt) {
             // Inline: for whoever is above, as is (buche checks the hash).
             (Some((content, encoding)), _, salt) => {

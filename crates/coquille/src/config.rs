@@ -115,14 +115,24 @@ pub struct ConfigError {
 /// is a command line, run when clicked).
 #[derive(Clone, Debug)]
 pub enum PartSpec {
-    Text { text: String, style: Option<String>, action: Option<Value> },
-    Spacer { action: Option<Value> },
+    Text {
+        text: String,
+        style: Option<String>,
+        action: Option<Value>,
+    },
+    Spacer {
+        action: Option<Value>,
+    },
     /// Parts taken together: shown only if every substitution in them comes
     /// out non-empty (e.g. a separator and the git branch, outside of a
     /// repository; a group in it that hides doesn't hide it), styled
     /// together and one click target for its action (see buche's
     /// GroupPart). Its style is a template, like a text's.
-    Group { group: Vec<PartSpec>, style: Option<String>, action: Option<Value> },
+    Group {
+        group: Vec<PartSpec>,
+        style: Option<String>,
+        action: Option<Value>,
+    },
 }
 
 /// The prompt's look, as configured: its variables (templates, like the
@@ -189,12 +199,18 @@ struct Problems<'a> {
 
 impl Problems<'_> {
     fn add(&mut self, file: Option<&str>, message: impl Into<String>) {
-        self.errors.push(ConfigError { file: file.map(str::to_owned), message: message.into() });
+        self.errors.push(ConfigError {
+            file: file.map(str::to_owned),
+            message: message.into(),
+        });
     }
 
     fn add_untrusted(&mut self, file: &str, hash: String) {
         if !self.untrusted.iter().any(|u| u.file == file) {
-            self.untrusted.push(TrustedFile { file: file.to_owned(), hash });
+            self.untrusted.push(TrustedFile {
+                file: file.to_owned(),
+                hash,
+            });
         }
     }
 
@@ -219,7 +235,9 @@ impl Problems<'_> {
             return;
         }
         // (What can't be read is asked about as is.)
-        let Some(Value::Object(data)) = parse_yaml(content).ok().flatten() else { return };
+        let Some(Value::Object(data)) = parse_yaml(content).ok().flatten() else {
+            return;
+        };
         let dir = Path::new(file).parent().unwrap_or(Path::new("/"));
         let mut deps: Vec<(String, bool)> = Vec::new();
         for src in data.get("sources").and_then(Value::as_array).into_iter().flatten() {
@@ -228,9 +246,10 @@ impl Problems<'_> {
             }
         }
         for item in data.get("source-env").and_then(Value::as_array).into_iter().flatten() {
-            if let (Some(source), Some("bash")) =
-                (item.get("source").and_then(Value::as_str), item.get("language").and_then(Value::as_str))
-            {
+            if let (Some(source), Some("bash")) = (
+                item.get("source").and_then(Value::as_str),
+                item.get("language").and_then(Value::as_str),
+            ) {
                 let path = resolve(dir, expand_source_path(source, self.cwd, self.env));
                 deps.push((path.to_string_lossy().into_owned(), false));
             }
@@ -279,7 +298,9 @@ fn js_string(v: &Value) -> String {
 /// XDG_CONFIG_HOME defaults to ~/.config; XDG_CONFIG_DIRS defaults to /etc/xdg.
 fn xdg_config_paths(env: &HashMap<String, String>) -> Vec<PathBuf> {
     let get = |name: &str| env.get(name).filter(|v| !v.is_empty());
-    let home_dir = get("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+    let home_dir = get("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"));
     let dirs = get("XDG_CONFIG_DIRS").map_or("/etc/xdg", |v| v.as_str());
     std::iter::once(home_dir)
         .chain(dirs.split(':').filter(|d| !d.is_empty()).map(PathBuf::from))
@@ -327,10 +348,18 @@ struct EnvEntry {
 ///   { value: [...], append?, separator? }
 fn parse_env_entry(raw: &Value) -> Result<EnvEntry, String> {
     if raw.is_string() || raw.is_number() {
-        return Ok(EnvEntry { value: js_string(raw), export: true, append: false, separator: ":".into() });
+        return Ok(EnvEntry {
+            value: js_string(raw),
+            export: true,
+            append: false,
+            separator: ":".into(),
+        });
     }
     let Some(obj) = raw.as_object() else {
-        return Err(format!("expected a string, a number or {{value, ...}}, got {}", describe(raw)));
+        return Err(format!(
+            "expected a string, a number or {{value, ...}}, got {}",
+            describe(raw)
+        ));
     };
     let separator = obj.get("separator").and_then(Value::as_str).unwrap_or(":").to_owned();
     let value = match obj.get("value") {
@@ -354,7 +383,9 @@ const OWN_CATEGORY: &str = "cq";
 /// description (see BUILTIN_ACTIONS), where it has none of its own.
 fn with_builtin_help(binding: &mut Value) {
     let Some(obj) = binding.as_object_mut() else { return };
-    let Some(action) = obj.get("builtin").and_then(Value::as_str).and_then(builtin_action) else { return };
+    let Some(action) = obj.get("builtin").and_then(Value::as_str).and_then(builtin_action) else {
+        return;
+    };
     for (name, text) in [("title", action.title), ("description", action.description)] {
         if !obj.contains_key(name) {
             obj.insert(name.into(), json!(text));
@@ -384,15 +415,33 @@ fn with_own_category(binding: &mut Value) {
 /// explicit), or what is wrong with it.
 pub fn parse_action(raw: &Value) -> Result<Value, String> {
     if let Some(command) = raw.as_str() {
-        return if command.trim().is_empty() { Err("empty command".into()) } else { Ok(json!({ "command": command })) };
+        return if command.trim().is_empty() {
+            Err("empty command".into())
+        } else {
+            Ok(json!({ "command": command }))
+        };
     }
-    let expected =
-        || format!("expected a command line, {{command: <command line>}} or {{builtin: <name>}}, got {}", describe(raw));
-    let Some(obj) = raw.as_object() else { return Err(expected()) };
+    let expected = || {
+        format!(
+            "expected a command line, {{command: <command line>}} or {{builtin: <name>}}, got {}",
+            describe(raw)
+        )
+    };
+    let Some(obj) = raw.as_object() else {
+        return Err(expected());
+    };
     if obj.contains_key("builtin") == obj.contains_key("command") {
         return Err(expected());
     }
-    const FIELDS: &[&str] = &["builtin", "command", "freeze", "inherit", "title", "description", "categories"];
+    const FIELDS: &[&str] = &[
+        "builtin",
+        "command",
+        "freeze",
+        "inherit",
+        "title",
+        "description",
+        "categories",
+    ];
     if let Some(extra) = obj.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("unknown field {extra:?}"));
     }
@@ -415,7 +464,11 @@ pub fn parse_action(raw: &Value) -> Result<Value, String> {
     } else {
         let builtin = obj["builtin"].as_str().and_then(builtin_action).ok_or_else(|| {
             let names: Vec<&str> = BUILTIN_ACTIONS.iter().map(|a| a.name).collect();
-            format!("unknown builtin {} (expected one of: {})", obj["builtin"], names.join(", "))
+            format!(
+                "unknown builtin {} (expected one of: {})",
+                obj["builtin"],
+                names.join(", ")
+            )
         })?;
         action.insert("builtin".into(), json!(builtin.name));
         action.insert("freeze".into(), json!(freeze.unwrap_or(builtin.freezes)));
@@ -461,13 +514,23 @@ fn parse_prompt_parts(raw: &Value, place: &str) -> Result<Vec<PartSpec>, String>
     for (i, item) in items.iter().enumerate() {
         let here = format!("{place}[{i}]");
         if let Some(text) = item.as_str() {
-            parts.push(PartSpec::Text { text: text.into(), style: None, action: None });
+            parts.push(PartSpec::Text {
+                text: text.into(),
+                style: None,
+                action: None,
+            });
             continue;
         }
         let Some(obj) = item.as_object() else {
-            return Err(format!("{here}: expected a string or a mapping, got {}", describe(item)));
+            return Err(format!(
+                "{here}: expected a string or a mapping, got {}",
+                describe(item)
+            ));
         };
-        let kinds: Vec<&str> = ["text", "spacer", "group"].into_iter().filter(|k| obj.contains_key(*k)).collect();
+        let kinds: Vec<&str> = ["text", "spacer", "group"]
+            .into_iter()
+            .filter(|k| obj.contains_key(*k))
+            .collect();
         let [kind] = kinds.as_slice() else {
             return Err(format!("{here}: expected exactly one of text, spacer or group"));
         };
@@ -497,7 +560,11 @@ fn parse_prompt_parts(raw: &Value, place: &str) -> Result<Vec<PartSpec>, String>
             }
         }
         parts.push(match *kind {
-            "group" => PartSpec::Group { group: parse_prompt_parts(&obj["group"], &format!("{here}.group"))?, style, action },
+            "group" => PartSpec::Group {
+                group: parse_prompt_parts(&obj["group"], &format!("{here}.group"))?,
+                style,
+                action,
+            },
             "spacer" => {
                 if obj["spacer"] != "grow" {
                     return Err(format!("{here}.spacer: expected \"grow\""));
@@ -509,7 +576,11 @@ fn parse_prompt_parts(raw: &Value, place: &str) -> Result<Vec<PartSpec>, String>
                 if !text.is_string() && !text.is_number() {
                     return Err(format!("{here}.text: expected a string, got {}", describe(text)));
                 }
-                PartSpec::Text { text: js_string(text), style, action }
+                PartSpec::Text {
+                    text: js_string(text),
+                    style,
+                    action,
+                }
             }
         });
     }
@@ -531,7 +602,11 @@ fn load_bash_source_env(source: &str, file: &str, problems: &mut Problems) -> Ve
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let reason = if stderr.is_empty() { format!("exit status {}", output.status) } else { stderr };
+            let reason = if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            };
             problems.add(Some(file), format!("source-env: sourcing {source} failed: {reason}"));
             return vec![];
         }
@@ -543,9 +618,13 @@ fn load_bash_source_env(source: &str, file: &str, problems: &mut Problems) -> Ve
     String::from_utf8_lossy(&output.stdout)
         .split('\0')
         .filter_map(|entry| match entry.split_once('=') {
-            Some((name, value)) if !name.is_empty() => {
-                Some((name.to_owned(), EnvValue { value: value.to_owned(), export: true }))
-            }
+            Some((name, value)) if !name.is_empty() => Some((
+                name.to_owned(),
+                EnvValue {
+                    value: value.to_owned(),
+                    export: true,
+                },
+            )),
             _ => None,
         })
         .collect()
@@ -574,7 +653,13 @@ fn read_config_file(path: &Path, problems: &mut Problems, global: bool) -> Optio
         problems.discover(&resolved, &bytes, &mut HashSet::new());
         return None;
     }
-    entry_from(&bytes, &shown, Path::new(&resolved).parent().unwrap_or(Path::new("/")), global, problems)
+    entry_from(
+        &bytes,
+        &shown,
+        Path::new(&resolved).parent().unwrap_or(Path::new("/")),
+        global,
+        problems,
+    )
 }
 
 fn entry_from(bytes: &[u8], file: &str, dir: &Path, global: bool, problems: &mut Problems) -> Option<ConfigEntry> {
@@ -584,9 +669,20 @@ fn entry_from(bytes: &[u8], file: &str, dir: &Path, global: bool, problems: &mut
             None
         }
         Ok(None) => None, // an empty file
-        Ok(Some(Value::Object(data))) => Some(ConfigEntry { data, dir: dir.to_owned(), file: file.to_owned(), global }),
+        Ok(Some(Value::Object(data))) => Some(ConfigEntry {
+            data,
+            dir: dir.to_owned(),
+            file: file.to_owned(),
+            global,
+        }),
         Ok(Some(other)) => {
-            problems.add(Some(file), format!("expected a mapping at the top level, got {}; file ignored", describe(&other)));
+            problems.add(
+                Some(file),
+                format!(
+                    "expected a mapping at the top level, got {}; file ignored",
+                    describe(&other)
+                ),
+            );
             None
         }
     }
@@ -594,14 +690,19 @@ fn entry_from(bytes: &[u8], file: &str, dir: &Path, global: bool, problems: &mut
 
 /// Expand the `sources` list of one config entry, appending to `out`.
 fn expand_sources(entry: &ConfigEntry, out: &mut Vec<ConfigEntry>, problems: &mut Problems) {
-    let Some(sources) = entry.data.get("sources") else { return };
+    let Some(sources) = entry.data.get("sources") else {
+        return;
+    };
     let Some(sources) = sources.as_array() else {
         problems.add(Some(&entry.file), "`sources` must be a list of paths");
         return;
     };
     for src in sources {
         let Some(src) = src.as_str() else {
-            problems.add(Some(&entry.file), format!("sources: expected a path, got {}", describe(src)));
+            problems.add(
+                Some(&entry.file),
+                format!("sources: expected a path, got {}", describe(src)),
+            );
             continue;
         };
         let path = resolve(&entry.dir, src);
@@ -661,7 +762,11 @@ fn truthy(v: Option<&Value>) -> bool {
 /// Expand $NAME / ${NAME} in a `source-env` path ($PWD is `cwd`).
 fn expand_source_path(source: &str, cwd: &Path, env: &HashMap<String, String>) -> String {
     crate::expand::expand_env_vars(source, &|name| {
-        if name == "PWD" { Some(cwd.to_string_lossy().into_owned()) } else { env.get(name).cloned() }
+        if name == "PWD" {
+            Some(cwd.to_string_lossy().into_owned())
+        } else {
+            env.get(name).cloned()
+        }
     })
 }
 
@@ -681,14 +786,22 @@ const KNOWN_KEYS: &[&str] = &[
 
 /// Apply one config file on top of `config` (it wins over what is there).
 fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut Problems) {
-    let ConfigEntry { data, dir, file, global } = entry;
+    let ConfigEntry {
+        data,
+        dir,
+        file,
+        global,
+    } = entry;
     let file = file.as_str();
     let section = |name: &str, problems: &mut Problems| -> Option<Map<String, Value>> {
         match data.get(name) {
             None | Some(Value::Null) => None,
             Some(Value::Object(o)) => Some(o.clone()),
             Some(other) => {
-                problems.add(Some(file), format!("`{name}` must be a mapping, got {}; ignored", describe(other)));
+                problems.add(
+                    Some(file),
+                    format!("`{name}` must be a mapping, got {}; ignored", describe(other)),
+                );
                 None
             }
         }
@@ -711,7 +824,10 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
                 };
                 if item.get("language").and_then(Value::as_str) != Some("bash") {
                     let language = item.get("language").map_or("undefined".into(), Value::to_string);
-                    problems.add(Some(file), format!("source-env: unsupported language {language} (only bash)"));
+                    problems.add(
+                        Some(file),
+                        format!("source-env: unsupported language {language} (only bash)"),
+                    );
                     continue;
                 }
                 let source = resolve(dir, expand_source_path(source, problems.cwd, problems.env));
@@ -752,12 +868,22 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
         };
         let mut value = parsed.value;
         if parsed.append {
-            let current = config.env.get(&name).map(|v| v.value.clone()).or_else(|| problems.env.get(&name).cloned());
+            let current = config
+                .env
+                .get(&name)
+                .map(|v| v.value.clone())
+                .or_else(|| problems.env.get(&name).cloned());
             if let Some(current) = current.filter(|c| !c.is_empty()) {
                 value = format!("{current}{}{value}", parsed.separator);
             }
         }
-        config.env.insert(name, EnvValue { value, export: parsed.export });
+        config.env.insert(
+            name,
+            EnvValue {
+                value,
+                export: parsed.export,
+            },
+        );
     }
 
     if data.contains_key("control") {
@@ -766,7 +892,14 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
     for (name, raw) in section("daemons", problems).unwrap_or_default() {
         match parse_daemon_cmd(&raw) {
             Ok((cmd, args)) => {
-                config.daemons.insert(name, DaemonSpec { cmd, args, config_dir: dir.to_string_lossy().into_owned() });
+                config.daemons.insert(
+                    name,
+                    DaemonSpec {
+                        cmd,
+                        args,
+                        config_dir: dir.to_string_lossy().into_owned(),
+                    },
+                );
             }
             Err(e) => problems.add(Some(file), format!("daemons.{name}: {e}; ignored")),
         }
@@ -775,7 +908,10 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
     if let Some(prompt) = section("prompt", problems) {
         for key in prompt.keys() {
             if key == "color" {
-                problems.add(Some(file), "prompt.color: the accent is now a variable: prompt.vars.COLOR (ignored)");
+                problems.add(
+                    Some(file),
+                    "prompt.color: the accent is now a variable: prompt.vars.COLOR (ignored)",
+                );
             } else if key != "vars" && key != "parts" {
                 problems.add(Some(file), format!("prompt: unknown key `{key}` (ignored)"));
             }
@@ -787,7 +923,11 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
                 // variable keeps its place in the order: those after it may
                 // use it).
                 for (name, raw) in vars {
-                    let value = if raw.is_number() { Some(js_string(raw)) } else { raw.as_str().map(str::to_owned) };
+                    let value = if raw.is_number() {
+                        Some(js_string(raw))
+                    } else {
+                        raw.as_str().map(str::to_owned)
+                    };
                     let problem = match &value {
                         Some(v) => template_problem(v),
                         None => Some(format!("expected a string, got {}", describe(raw))),
@@ -795,7 +935,10 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
                     let valid_name = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                     if !valid_name {
-                        problems.add(Some(file), format!("prompt.vars: {name:?} is not a variable name; ignored"));
+                        problems.add(
+                            Some(file),
+                            format!("prompt.vars: {name:?} is not a variable name; ignored"),
+                        );
                     } else if let Some(problem) = problem {
                         problems.add(Some(file), format!("prompt.vars.{name}: {problem}; ignored"));
                     } else {
@@ -808,7 +951,10 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
                 }
             }
             Some(other) => {
-                problems.add(Some(file), format!("prompt.vars: expected a mapping, got {}; ignored", describe(other)));
+                problems.add(
+                    Some(file),
+                    format!("prompt.vars: expected a mapping, got {}; ignored", describe(other)),
+                );
             }
         }
         if let Some(parts) = prompt.get("parts") {
@@ -822,7 +968,10 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
     match section("history", problems) {
         // (Every directory's shell writes to the same history file.)
         Some(_) if !global => {
-            problems.add(Some(file), "`history` is only read from the global configuration; ignored");
+            problems.add(
+                Some(file),
+                "`history` is only read from the global configuration; ignored",
+            );
         }
         Some(history) => {
             for key in history.keys().filter(|k| *k != "size") {
@@ -845,13 +994,19 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
         None | Some(Value::Null) => {}
         // (A directory's configuration doesn't get to hand out the privilege.)
         Some(_) if !global => {
-            problems.add(Some(file), "`control-commands` is only read from the global configuration; ignored");
+            problems.add(
+                Some(file),
+                "`control-commands` is only read from the global configuration; ignored",
+            );
         }
         Some(Value::Array(items)) => {
             for (i, item) in items.iter().enumerate() {
                 let here = format!("control-commands[{i}]");
                 let Some(obj) = item.as_object() else {
-                    problems.add(Some(file), format!("{here}: expected {{path, hash}}, got {}; ignored", describe(item)));
+                    problems.add(
+                        Some(file),
+                        format!("{here}: expected {{path, hash}}, got {}; ignored", describe(item)),
+                    );
                     continue;
                 };
                 if let Some(extra) = obj.keys().find(|k| *k != "path" && *k != "hash") {
@@ -861,7 +1016,9 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
                 let shown = obj.get("path").map_or("undefined".into(), Value::to_string);
                 // (A full path, or a bare name with no slash: found in PATH
                 // each time it runs, so which file it is depends on PATH.)
-                let full = name.map(expand_home).filter(|p| !p.is_empty() && (p.starts_with('/') || !p.contains('/')));
+                let full = name
+                    .map(expand_home)
+                    .filter(|p| !p.is_empty() && (p.starts_with('/') || !p.contains('/')));
                 let Some(full) = full else {
                     problems.add(Some(file), format!(
                         "{here}.path: expected a full path or a name to find in PATH (e.g. sel), got {shown}; ignored"
@@ -870,7 +1027,11 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
                 };
                 // (A bare name stays as it is: approval.rs looks it up when the
                 // command runs, when PATH is what it will be.)
-                let target = if full.starts_with('/') { resolve(Path::new("/"), &full) } else { PathBuf::from(&full) };
+                let target = if full.starts_with('/') {
+                    resolve(Path::new("/"), &full)
+                } else {
+                    PathBuf::from(&full)
+                };
                 let name = name.unwrap_or_default();
                 match obj.get("hash") {
                     // (Taking a file whatever it holds is to be said: hash: null.)
@@ -893,7 +1054,10 @@ fn apply_entry(config: &mut ResolvedConfig, entry: &ConfigEntry, problems: &mut 
         }
         Some(other) => problems.add(
             Some(file),
-            format!("`control-commands` must be a list of {{path, hash}}, got {}; ignored", describe(other)),
+            format!(
+                "`control-commands` must be a list of {{path, hash}}, got {}; ignored",
+                describe(other)
+            ),
         ),
     }
 
@@ -929,7 +1093,13 @@ pub fn load_config(cwd: &Path, env: &HashMap<String, String>) -> ResolvedConfig 
     let mut config = ResolvedConfig::default();
 
     // coquille's own defaults first (lowest priority).
-    if let Some(defaults) = entry_from(DEFAULT_CONFIG.as_bytes(), DEFAULT_CONFIG_NAME, Path::new("/"), true, &mut problems) {
+    if let Some(defaults) = entry_from(
+        DEFAULT_CONFIG.as_bytes(),
+        DEFAULT_CONFIG_NAME,
+        Path::new("/"),
+        true,
+        &mut problems,
+    ) {
         apply_entry(&mut config, &defaults, &mut problems);
     }
 
@@ -985,11 +1155,19 @@ mod tests {
         });
         assert_eq!(config.bindings["Tab"], tab);
         assert_eq!(config.history_size, 10000);
-        assert_eq!(config.prompt.vars, vec![("COLOR".to_owned(), "${HOSTNAME|hue}".to_owned())]);
+        assert_eq!(
+            config.prompt.vars,
+            vec![("COLOR".to_owned(), "${HOSTNAME|hue}".to_owned())]
+        );
         assert_eq!(config.prompt.parts.len(), 4);
         // cq is its own control command (see load_config).
         let exe = std::env::current_exe().unwrap();
-        assert!(config.control_commands.iter().any(|c| c.path == exe && c.hash.is_none()));
+        assert!(
+            config
+                .control_commands
+                .iter()
+                .any(|c| c.path == exe && c.hash.is_none())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1037,7 +1215,10 @@ mod tests {
         let mut b = parse_action(&json!("ls")).unwrap();
         with_builtin_help(&mut b);
         assert_eq!(b, json!({"command": "ls"}));
-        assert_eq!(parse_action(&json!({"builtin": "next"})), Ok(json!({"builtin": "next", "freeze": false})));
+        assert_eq!(
+            parse_action(&json!({"builtin": "next"})),
+            Ok(json!({"builtin": "next", "freeze": false}))
+        );
     }
 
     #[test]
@@ -1055,7 +1236,10 @@ mod tests {
         let home = home().to_string_lossy().into_owned();
         assert_eq!(
             parse_daemon_cmd(&json!("~/bin/w --x 'a b' $THIS_CONFIG_DIR/f")),
-            Ok((format!("{home}/bin/w"), vec!["--x".into(), "a b".into(), "$THIS_CONFIG_DIR/f".into()]))
+            Ok((
+                format!("{home}/bin/w"),
+                vec!["--x".into(), "a b".into(), "$THIS_CONFIG_DIR/f".into()]
+            ))
         );
         assert!(parse_daemon_cmd(&json!("a | b")).is_err());
     }

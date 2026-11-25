@@ -52,7 +52,10 @@ pub fn changes(before: &Snapshot, after: &Snapshot) -> Vec<FileChange> {
             (_, None) => "deleted",
             _ => "modified",
         };
-        result.push(FileChange { file: file.clone(), change });
+        result.push(FileChange {
+            file: file.clone(),
+            change,
+        });
     }
     result
 }

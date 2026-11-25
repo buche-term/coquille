@@ -1,6 +1,7 @@
 //! A child program, with:
 //!  - a PTY for stdin/stdout/stderr (or pipes, in pipelines);
-//!  - fd 3, data in (JSON lines from the interface);
+//!  - fd 3, the new protocol's channel (both ways; see router.rs), its
+//!    greeting in $BUCHE_CHANNEL;
 //!  - fd 4, data out (JSON lines for its GUI, its `$frame`);
 //!  - fd 5, its control channel (protocol messages, both ways).
 //!
@@ -32,6 +33,7 @@ use crate::history::history_file;
 use crate::library::{LIB_SALT_ENV, LibraryFiles, forward_library, new_salt, verify_library};
 use crate::message::{Message, kind};
 use crate::protocol::{self, process_addr, view_addr};
+use crate::router::{self, Router};
 use crate::util::{Utf8Decoder, address_of, merged, qualify, resolve};
 
 /// A redirection of one of the child's fds (0 to 5).
@@ -101,8 +103,8 @@ pub struct ProcessOptions {
 
 /// What the process's tasks share: how to say something, and how its views
 /// are declared.
-struct Shared {
-    process_id: String,
+pub(crate) struct Shared {
+    pub(crate) process_id: String,
     tx: RefCell<Option<mpsc::UnboundedSender<Message>>>,
     /// The views already declared (each is, the first time something is sent
     /// to it: whichever comes first takes the process's placeholder over).
@@ -115,7 +117,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn emit(&self, message: Message) {
+    pub(crate) fn emit(&self, message: Message) {
         if let Some(tx) = &*self.tx.borrow() {
             let _ = tx.send(message);
         }
@@ -127,7 +129,7 @@ impl Shared {
 
     /// Send `message` to one of the process's views (`$stdout` or `$frame`),
     /// declaring it first if need be.
-    fn send_to(&self, view: &'static str, view_kind: &str, message: Value) {
+    pub(crate) fn send_to(&self, view: &'static str, view_kind: &str, message: Value) {
         if self.declared.borrow_mut().insert(view) {
             let look = if view == "$stdout" {
                 self.stdout_look.borrow().clone()
@@ -191,7 +193,7 @@ pub struct Process {
     stdin: RefCell<Option<Writer>>,
     stdin_gone: Rc<StdinGone>,
     stdout_stop: RefCell<Option<oneshot::Sender<()>>>,
-    datain: Writer,
+    router: Option<Rc<Router>>,
     control: Writer,
 }
 
@@ -241,7 +243,7 @@ fn json_line(value: &Value) -> Vec<u8> {
 }
 
 /// What the control channel's handler needs (see on_control).
-struct Control {
+pub(crate) struct Control {
     shared: Rc<Shared>,
     cmd: String,
     libraries: Option<Rc<LibraryFiles>>,
@@ -335,7 +337,7 @@ impl Control {
     /// A library declaration, its proofs checked against the files (see
     /// library.rs), goes on with the files' hashes — or with this shell's
     /// own proofs, under another shell (which gave us a salt).
-    async fn declare_library(&self, message: &Value, from: Value) {
+    pub(crate) async fn declare_library(&self, message: &Value, from: Value) {
         let result = async {
             let libraries = self
                 .libraries
@@ -422,7 +424,8 @@ impl Process {
             held.push(child);
             parent_ends.push(parent);
         }
-        let [datain_p, dataout_p, control_p]: [OwnedFd; 3] = parent_ends.try_into().unwrap();
+        let channel_child = map[3];
+        let [channel_p, dataout_p, control_p]: [OwnedFd; 3] = parent_ends.try_into().unwrap();
 
         for redirect in &redirects {
             match redirect {
@@ -459,6 +462,18 @@ impl Process {
         }
 
         let salt = new_salt();
+        // The greeting, if fd 3 is still the channel (a redirection may have
+        // sent it elsewhere).
+        let greeting = held
+            .iter()
+            .find(|fd| fd.as_raw_fd() == channel_child && map[3] == channel_child)
+            .map(|end| {
+                let command_text = env
+                    .get("CQ_CURRENT_COMMAND")
+                    .and_then(|c| serde_json::from_str::<Value>(c).ok())
+                    .and_then(|c| c.get("text").and_then(Value::as_str).map(str::to_owned));
+                router::greeting(&process_id, end, &salt, command_text.as_deref()).to_string()
+            });
         let mut command = tokio::process::Command::new(cmd);
         command
             .args(args)
@@ -474,6 +489,10 @@ impl Process {
                 (LIB_SALT_ENV, salt.clone()),
             ])
             .current_dir(&cwd);
+        match &greeting {
+            Some(greeting) => command.env(router::GREETING_ENV, greeting),
+            None => command.env_remove(router::GREETING_ENV),
+        };
         unsafe {
             command.pre_exec(move || child_setup(&map));
         }
@@ -505,13 +524,32 @@ impl Process {
             None => None,
         };
         let control_fd = dup_cloexec(control_p.as_raw_fd())?;
-        let datain = spawn_writer(FdStream::new(datain_p)?, None);
-        let control = spawn_writer(FdStream::new(control_fd)?, None);
+        let control_writer = spawn_writer(FdStream::new(control_fd)?, None);
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let (stdout_stop_tx, stdout_stop_rx) = oneshot::channel();
 
         let pid = child.as_ref().ok().and_then(|c| c.id()).map(|p| p as i32);
+
+        // fd 5: the control channel. Its messages are handled in order: a
+        // library declaration is checked before what follows is passed on,
+        // so that the GUI content using it never overtakes it.
+        let control = Rc::new(Control {
+            shared: shared.clone(),
+            cmd: cmd.to_owned(),
+            libraries,
+            salt,
+            parent_salt,
+            delegations,
+            privileged,
+            refusal,
+        });
+
+        // fd 3: the new protocol's channel (see router.rs).
+        let channel_writer = spawn_writer(FdStream::new(dup_cloexec(channel_p.as_raw_fd())?)?, None);
+        let router = greeting
+            .is_some()
+            .then(|| Router::new(shared.clone(), control.clone(), channel_writer, pid));
         let process = Rc::new(Process {
             process_id,
             pid,
@@ -524,8 +562,8 @@ impl Process {
             stdin: RefCell::new(stdin),
             stdin_gone: stdin_gone.clone(),
             stdout_stop: RefCell::new(Some(stdout_stop_tx)),
-            datain,
-            control,
+            router: router.clone(),
+            control: control_writer,
         });
 
         let mut child = match child {
@@ -569,19 +607,10 @@ impl Process {
             async { true }
         }));
 
-        // fd 5: the control channel. Its messages are handled in order: a
-        // library declaration is checked before what follows is passed on,
-        // so that the GUI content using it never overtakes it.
-        let control = Rc::new(Control {
-            shared: shared.clone(),
-            cmd: cmd.to_owned(),
-            libraries,
-            salt,
-            parent_salt,
-            delegations,
-            privileged,
-            refusal,
-        });
+        let channel_task = match router {
+            Some(router) => Some(spawn_local(router.run(FdStream::new(channel_p)?))),
+            None => None,
+        };
         let control_task = spawn_local(json_lines(FdStream::new(control_p)?, move |message| {
             let control = control.clone();
             async move {
@@ -596,6 +625,9 @@ impl Process {
             // What it said before it ended comes before its close.
             let _ = data_task.await;
             let _ = control_task.await;
+            if let Some(task) = channel_task {
+                let _ = task.await;
+            }
             if let Some(task) = stdout_task {
                 let _ = task.await;
             }
@@ -670,9 +702,12 @@ impl Process {
         }
     }
 
-    /// Send a JSON value on the data channel (fd 3).
-    pub fn write_datain(&self, value: &Value) {
-        let _ = self.datain.send(json_line(value));
+    /// A message from the terminal for its `$ui` view, the one its channel
+    /// (fd 3) draws (see router.rs).
+    pub fn feedback(&self, msg: &Value) {
+        if let Some(router) = &self.router {
+            router.feedback(msg);
+        }
     }
 
     /// Send a message on the control channel (fd 5).

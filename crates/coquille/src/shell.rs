@@ -43,7 +43,7 @@ const MAX_RUNS: usize = 1000;
 
 /// The views of a process that are the shell's (not its child's): its
 /// placeholder, terminal and frame.
-const PROCESS_VIEWS: &[&str] = &["?", "$stdout", "$frame"];
+const PROCESS_VIEWS: &[&str] = &["?", "$stdout", "$frame", "$ui"];
 
 static ZONE_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(\S+)\s+").unwrap());
 
@@ -553,6 +553,14 @@ impl Shell {
             _ => None,
         };
         let terminal = rest.is_empty() || matches!(view, Some("?" | "$stdout"));
+        // Its `$ui` is drawn from its channel (fd 3): what is said there
+        // goes back on it.
+        if view == Some("$ui") {
+            if !matches!(kind(msg), "signal" | "resize" | "text") {
+                proc.feedback(msg);
+            }
+            return;
+        }
         match kind(msg) {
             "signal" if view.is_some() => {}
             "signal" if rest.is_empty() => {
@@ -1643,7 +1651,8 @@ impl Shell {
     }
 
     /// Feed `dst` what `src` outputs, as a pipe would: its stdout to its
-    /// stdin, its fd 4 to its fd 3; and its end, as the end of its input. If
+    /// stdin; and its end, as the end of its input. (Their channels, fd 3,
+    /// are not connected yet: each draws its own `$ui`.) If
     /// `dst` stops reading (`head` has what it wants, say), `src` gets
     /// SIGPIPE on its next write, as with a real pipe.
     fn connect(self: &Rc<Self>, src: Rc<Process>, dst: Rc<Process>) {
@@ -1671,8 +1680,6 @@ impl Shell {
                     && message.and_then(|m| m.get("stream")) == Some(&json!("stdout"))
                 {
                     dst.write_stdin(message.and_then(|m| m["text"].as_str()).unwrap_or_default());
-                } else if kind(&event) == "send" && view == Some("$frame") && message_kind == Some("data") {
-                    dst.write_datain(&message.unwrap()["data"]);
                 } else if kind(&event) == "close" && from_len(&event) == Some(3) {
                     shell.untrack(&src.process_id, Some(&src));
                     dst.close_stdin();

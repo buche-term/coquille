@@ -17,7 +17,11 @@ fn short_path(file: &str) -> String {
     let in_home = short == "~" || short.starts_with("~/");
     let rest = if in_home { &short[1..] } else { &short[..] };
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 { short } else { format!("... {}", parts[parts.len() - 2..].join("/")) }
+    if parts.len() <= 2 {
+        short
+    } else {
+        format!("... {}", parts[parts.len() - 2..].join("/"))
+    }
 }
 
 /// An accent picked from `text`: a hue (H0 to H359).
@@ -43,9 +47,8 @@ fn filter(name: &str) -> Option<fn(&str) -> String> {
 }
 
 /// `${NAME}` or `${NAME|filter|...}` (spaces allowed around the bars).
-static BRACED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*((?:\|\s*[A-Za-z_][A-Za-z0-9_]*\s*)*)\}").unwrap()
-});
+static BRACED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*((?:\|\s*[A-Za-z_][A-Za-z0-9_]*\s*)*)\}").unwrap());
 static BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*").unwrap());
 
 fn filters_of(spec: &str) -> Vec<&str> {
@@ -61,10 +64,7 @@ pub fn template_problem(template: &str) -> Option<String> {
         if rest.starts_with('$') {
             i += 1;
         } else if rest.starts_with('(') {
-            return Some(
-                "commands ($(…)) are not run in templates: have a daemon set a variable instead"
-                    .into(),
-            );
+            return Some("commands ($(…)) are not run in templates: have a daemon set a variable instead".into());
         } else if rest.starts_with('{') {
             let Some(m) = BRACED.captures(rest) else {
                 return Some(format!("malformed ${{…}} in {template:?}"));
@@ -72,10 +72,7 @@ pub fn template_problem(template: &str) -> Option<String> {
             for f in filters_of(&m[2]) {
                 if filter(f).is_none() {
                     let known: Vec<_> = FILTERS.iter().map(|(n, _)| *n).collect();
-                    return Some(format!(
-                        "unknown filter {f:?} (expected one of: {})",
-                        known.join(", ")
-                    ));
+                    return Some(format!("unknown filter {f:?} (expected one of: {})", known.join(", ")));
                 }
             }
         }
@@ -112,7 +109,11 @@ pub fn expand_template(template: &str, vars: &dyn Fn(&str) -> Option<String>) ->
             continue;
         }
         let (name, filters, len) = if let Some(m) = BRACED.captures(rest) {
-            (m.get(1).unwrap().as_str(), filters_of(m.get(2).unwrap().as_str()), m[0].len())
+            (
+                m.get(1).unwrap().as_str(),
+                filters_of(m.get(2).unwrap().as_str()),
+                m[0].len(),
+            )
         } else if let Some(m) = BARE.find(rest) {
             (m.as_str(), vec![], m.len())
         } else {
@@ -147,7 +148,11 @@ pub struct PromptLook {
 /// The host's name, short.
 pub fn hostname() -> String {
     let name = nix::unistd::gethostname().map(|h| h.to_string_lossy().into_owned());
-    name.unwrap_or_default().split('.').next().unwrap_or_default().to_owned()
+    name.unwrap_or_default()
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Render the prompt text from its configuration. Its own variables are
@@ -155,11 +160,7 @@ pub fn hostname() -> String {
 /// its `vars`, in order (each can use those before it), of which COLOR is
 /// its accent; then `lookup` (the shell's variables and the environment). It
 /// runs nothing: rendering it again whenever a variable changes is cheap.
-pub fn render_prompt(
-    spec: &PromptSpec,
-    cwd: &str,
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> PromptLook {
+pub fn render_prompt(spec: &PromptSpec, cwd: &str, lookup: &dyn Fn(&str) -> Option<String>) -> PromptLook {
     let mut own: HashMap<String, String> = HashMap::new();
     own.insert("HOSTNAME".into(), hostname());
     own.insert("PWD".into(), cwd.into());
@@ -195,7 +196,10 @@ fn render_parts(specs: &[PartSpec], vars: &dyn Fn(&str) -> Option<String>) -> (V
     let mut parts = Vec::new();
     let mut blank = false;
     let style_of = |style: &Option<String>| {
-        style.as_ref().map(|s| expand_template(s, vars).text).filter(|s| !s.is_empty())
+        style
+            .as_ref()
+            .map(|s| expand_template(s, vars).text)
+            .filter(|s| !s.is_empty())
     };
     for spec in specs {
         let mut part = Map::new();
@@ -294,11 +298,23 @@ mod tests {
         let spec = PromptSpec {
             vars: vec![("COLOR".into(), "red".into())],
             parts: vec![
-                PartSpec::Text { text: "$A".into(), style: Some("$COLOR".into()), action: None },
+                PartSpec::Text {
+                    text: "$A".into(),
+                    style: Some("$COLOR".into()),
+                    action: None,
+                },
                 PartSpec::Group {
                     group: vec![
-                        PartSpec::Text { text: " - ".into(), style: None, action: None },
-                        PartSpec::Text { text: "$NOPE".into(), style: None, action: None },
+                        PartSpec::Text {
+                            text: " - ".into(),
+                            style: None,
+                            action: None,
+                        },
+                        PartSpec::Text {
+                            text: "$NOPE".into(),
+                            style: None,
+                            action: None,
+                        },
                     ],
                     style: None,
                     action: None,
