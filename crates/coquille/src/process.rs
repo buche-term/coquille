@@ -99,6 +99,10 @@ pub struct ProcessOptions {
     /// if it tries.
     pub privileged: bool,
     pub refusal: String,
+    /// The ids of the stages before and after it, in a pipeline (for its
+    /// greeting: see router.rs).
+    pub upstream: Option<String>,
+    pub downstream: Option<String>,
 }
 
 /// What the process's tasks share: how to say something, and how its views
@@ -380,6 +384,8 @@ impl Process {
             delegations,
             privileged,
             refusal,
+            upstream,
+            downstream,
         } = opts;
 
         // A single PTY for stdin/stdout/stderr — this is how real terminals
@@ -472,7 +478,15 @@ impl Process {
                     .get("CQ_CURRENT_COMMAND")
                     .and_then(|c| serde_json::from_str::<Value>(c).ok())
                     .and_then(|c| c.get("text").and_then(Value::as_str).map(str::to_owned));
-                router::greeting(&process_id, end, &salt, command_text.as_deref()).to_string()
+                router::greeting(
+                    &process_id,
+                    end,
+                    &salt,
+                    command_text.as_deref(),
+                    upstream.as_deref(),
+                    downstream.as_deref(),
+                )
+                .to_string()
             });
         let mut command = tokio::process::Command::new(cmd);
         command
@@ -700,6 +714,11 @@ impl Process {
         if let Some(stop) = self.stdout_stop.borrow_mut().take() {
             let _ = stop.send(());
         }
+    }
+
+    /// Its end of the channel (fd 3), if it has one.
+    pub(crate) fn router(&self) -> Option<Rc<Router>> {
+        self.router.clone()
     }
 
     /// A message from the terminal for its `$ui` view, the one its channel

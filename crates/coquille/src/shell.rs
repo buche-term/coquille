@@ -34,6 +34,7 @@ use crate::process::{Delegate, Delegations, Process, ProcessOptions, Redirect, a
 use crate::prompt::{prompt_context, prompt_marker, render_prompt};
 use crate::protocol::{self, SELF, process_addr, prompt_configure, view_addr};
 use crate::requests::{Answer, PendingRequest, REQUESTS_HTML, pending_summary, render_requests, requests_schemas};
+use crate::router::Router;
 use crate::trust::{TrustedFile, trust, was_trusted};
 use crate::util::{address_of, cwd, merged, put_opt, relative, tildify, utf16_len, utf16_to_byte};
 use crate::words::word_before;
@@ -1505,6 +1506,8 @@ impl Shell {
             delegations: None,
             privileged: false,
             refusal: "not a control command".into(),
+            upstream: None,
+            downstream: None,
         }
     }
 
@@ -1651,11 +1654,15 @@ impl Shell {
     }
 
     /// Feed `dst` what `src` outputs, as a pipe would: its stdout to its
-    /// stdin; and its end, as the end of its input. (Their channels, fd 3,
-    /// are not connected yet: each draws its own `$ui`.) If
+    /// stdin; and its end, as the end of its input. Their channels (fd 3)
+    /// are linked too: `src`'s data goes to `dst`, `dst`'s feedback to
+    /// `src` (see router.rs). If
     /// `dst` stops reading (`head` has what it wants, say), `src` gets
     /// SIGPIPE on its next write, as with a real pipe.
     fn connect(self: &Rc<Self>, src: Rc<Process>, dst: Rc<Process>) {
+        if let (Some(up), Some(down)) = (src.router(), dst.router()) {
+            Router::link(&up, &down);
+        }
         let stop = src.clone();
         dst.on_stdin_gone(move || stop.close_stdout());
         let shell = self.clone();
@@ -1683,6 +1690,11 @@ impl Shell {
                 } else if kind(&event) == "close" && from_len(&event) == Some(3) {
                     shell.untrack(&src.process_id, Some(&src));
                     dst.close_stdin();
+                } else if matches!(kind(&event), "error" | "library") {
+                    // What its channel (fd 3) says about it, and the
+                    // libraries it declares (for the viewer, whichever
+                    // stage it is).
+                    shell.emit(event);
                 }
             }
         });
@@ -1702,12 +1714,18 @@ impl Shell {
         let n = stages.len();
         let mut last = Some(last);
         let mut procs: Vec<Rc<Process>> = vec![];
+        // (Each stage's greeting names the stages around it.)
+        let ids: Vec<String> = (0..n)
+            .map(|i| {
+                if i == n - 1 {
+                    last_id.to_owned()
+                } else {
+                    self.generate_process_id()
+                }
+            })
+            .collect();
         for (i, stage) in stages.iter().enumerate() {
-            let id = if i == n - 1 {
-                last_id.to_owned()
-            } else {
-                self.generate_process_id()
-            };
+            let id = ids[i].clone();
             let mut env = env.clone();
             env.extend(stage.env.iter().cloned());
             let mut options = self.process_options(env.clone(), cwd.to_owned());
@@ -1718,6 +1736,8 @@ impl Shell {
             options.pipe_stdin = i > 0;
             options.pipe_stdout = i < n - 1;
             options.redirects = stage.redirects.clone();
+            options.upstream = i.checked_sub(1).map(|j| ids[j].clone());
+            options.downstream = ids.get(i + 1).cloned();
             let cmd = match last.take_if(|_| i == n - 1) {
                 Some(last) => last(stage, &env, &mut options),
                 None => stage.cmd.clone(),

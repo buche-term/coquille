@@ -16,7 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
@@ -42,8 +42,16 @@ pub const UI_VIEW: &str = "$ui";
 /// large content, once there are any).
 const MAX_LINE: usize = 16 << 20;
 
-/// The greeting of process `id`, whose end of the channel is `child_end`.
-pub fn greeting(id: &str, child_end: &OwnedFd, salt: &str, command: Option<&str>) -> Value {
+/// The greeting of process `id`, whose end of the channel is `child_end`,
+/// between the stages `upstream` and `downstream` of a pipeline, if any.
+pub fn greeting(
+    id: &str,
+    child_end: &OwnedFd,
+    salt: &str,
+    command: Option<&str>,
+    upstream: Option<&str>,
+    downstream: Option<&str>,
+) -> Value {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let socket = if unsafe { libc::fstat(child_end.as_raw_fd(), &mut st) } == 0 {
         // (dev_t is signed on some systems, and -1 for sockets on macOS:
@@ -59,8 +67,8 @@ pub fn greeting(id: &str, child_end: &OwnedFd, salt: &str, command: Option<&str>
         "fd": CHANNEL_FD,
         "socket": socket,
         "address": [id],
-        "upstreams": [],
-        "downstreams": [["$term"]],
+        "upstreams": upstream.map_or(json!([]), |up| json!([[up]])),
+        "downstreams": json!([[downstream.unwrap_or("$term")]]),
         "lib_salt": salt,
     });
     if let Some(command) = command {
@@ -69,11 +77,17 @@ pub fn greeting(id: &str, child_end: &OwnedFd, salt: &str, command: Option<&str>
     greeting
 }
 
-/// Who holds the channel now.
+/// Who holds the channel now, and how it takes part (its ack).
 struct Claimant {
     pid: i32,
-    /// Whether it takes feedback (its ack's `feedback_down`).
+    /// Whether it takes feedback (`feedback_down`).
     feedback: bool,
+    /// Whether it takes upstream data (`reads`).
+    reads: bool,
+    /// How it takes updates of upstream states: "patch", "full" or "none".
+    updates: String,
+    /// Whether components and feedback go around it (`passthrough`).
+    passthrough: bool,
 }
 
 pub struct Router {
@@ -90,6 +104,17 @@ pub struct Router {
     /// Whether the consumer side still sends feedback; a `stop feedback`
     /// from the process ends it.
     feedback: Cell<bool>,
+    /// The next stage of a pipeline, which takes this one's data (else the
+    /// data is drawn in this process's `$ui`).
+    downstream: RefCell<Option<Rc<Router>>>,
+    /// The stage before, which this one's feedback goes to.
+    upstream: RefCell<Option<Weak<Router>>>,
+    /// What came from upstream before anyone claimed the channel.
+    inbox: RefCell<Vec<Value>>,
+    /// The upstream state as last delivered (for `updates: "full"`), and
+    /// whether one was (for `updates: "none"`).
+    upstream_state: RefCell<Option<Value>>,
+    delivered: Cell<bool>,
 }
 
 fn alive(pid: i32) -> bool {
@@ -106,6 +131,10 @@ fn excerpt(text: &str) -> String {
     short
 }
 
+fn kind_of(message: &Value) -> &str {
+    message.get("type").and_then(Value::as_str).unwrap_or_default()
+}
+
 impl Router {
     pub(crate) fn new(shared: Rc<Shared>, control: Rc<Control>, writer: Writer, child_pid: Option<i32>) -> Rc<Self> {
         Rc::new(Router {
@@ -116,11 +145,37 @@ impl Router {
             claimant: RefCell::new(None),
             claims: Cell::new(0),
             feedback: Cell::new(true),
+            downstream: RefCell::new(None),
+            upstream: RefCell::new(None),
+            inbox: RefCell::new(Vec::new()),
+            upstream_state: RefCell::new(None),
+            delivered: Cell::new(false),
         })
+    }
+
+    /// Make `down` the next stage of `up`: `up`'s data goes to `down`,
+    /// `down`'s feedback to `up`.
+    pub fn link(up: &Rc<Router>, down: &Rc<Router>) {
+        *up.downstream.borrow_mut() = Some(down.clone());
+        *down.upstream.borrow_mut() = Some(Rc::downgrade(up));
     }
 
     fn id(&self) -> &str {
         &self.shared.process_id
+    }
+
+    /// The claimant's address (the process's, or a segment's under it).
+    fn address(&self) -> Value {
+        let mut address = vec![json!(self.id())];
+        let claims = self.claims.get();
+        if claims > 1 {
+            address.push(json!(claims.to_string()));
+        }
+        json!(address)
+    }
+
+    fn upstream(&self) -> Option<Rc<Router>> {
+        self.upstream.borrow().as_ref().and_then(Weak::upgrade)
     }
 
     fn write(&self, value: &Value) {
@@ -165,18 +220,27 @@ impl Router {
                 .read_until(b'\n', &mut line)
                 .await
             {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => break,
                 Ok(n) if n > MAX_LINE => {
                     let id = self.id().to_owned();
                     self.error(format!(
                         "Process {id}: a message on fd {CHANNEL_FD} is over {} MiB; the channel is closed",
                         MAX_LINE >> 20
                     ));
-                    return;
+                    break;
                 }
                 Ok(_) => self.on_line(&line).await,
             }
         }
+        // Nobody holds the channel any more: no more data downstream, no
+        // more feedback upstream.
+        if self.claimant.borrow().is_some() {
+            self.emit_down(json!({ "type": "close", "stream": "data" }));
+        }
+        if let Some(up) = self.upstream() {
+            up.from_downstream(json!({ "type": "close", "stream": "feedback", "from": self.address() }));
+        }
+        self.inbox.borrow_mut().clear();
     }
 
     async fn on_line(&self, line: &[u8]) {
@@ -234,52 +298,57 @@ impl Router {
                 ),
             );
         }
-        let claims = self.claims.get() + 1;
-        self.claims.set(claims);
-        let mut address = vec![json!(self.id())];
-        if claims > 1 {
-            address.push(json!(claims.to_string()));
-        }
-        let feedback = ack.get("feedback_down").and_then(Value::as_bool).unwrap_or(true);
+        self.claims.set(self.claims.get() + 1);
+        let flag = |name: &str, default: bool| ack.get(name).and_then(Value::as_bool).unwrap_or(default);
+        let claimant = Claimant {
+            pid,
+            feedback: flag("feedback_down", true),
+            reads: flag("reads", false),
+            updates: ack.get("updates").and_then(Value::as_str).unwrap_or("patch").to_owned(),
+            passthrough: flag("passthrough", false),
+        };
         let nonce = ack.get("nonce").cloned().unwrap_or(json!(pid));
         self.write(&json!({
             "type": "welcome",
             "nonce": nonce,
-            "address": address,
-            "feedback": feedback && self.feedback.get(),
+            "address": self.address(),
+            "feedback": claimant.feedback && self.feedback.get(),
             "front": Value::Null,
         }));
-        *self.claimant.borrow_mut() = Some(Claimant { pid, feedback });
+        *self.claimant.borrow_mut() = Some(claimant);
+        // A new claimant starts from the upstream state as it is.
+        self.delivered.set(false);
+        let waiting = std::mem::take(&mut *self.inbox.borrow_mut());
+        for message in waiting {
+            self.from_upstream(message);
+        }
     }
 
     async fn on_message(&self, message: Value) {
         let id = self.id().to_owned();
-        let kind = message.get("type").and_then(Value::as_str).unwrap_or_default();
-        let field = |name: &str| message.get(name).cloned();
-        match kind {
+        match kind_of(&message) {
             "component" => {
-                let (Some(name), Some(code)) = (
-                    message.get("name").and_then(Value::as_str),
-                    message.get("code").and_then(Value::as_str),
-                ) else {
+                let ok = message.get("name").is_some_and(Value::is_string)
+                    && message.get("code").is_some_and(Value::is_string);
+                if !ok {
                     return self.error(format!("Process {id}: a component needs a `name` and `code` (strings)"));
-                };
-                self.to_ui(json!({ "type": "component", "name": name, "code": code }));
+                }
+                self.emit_down(message);
             }
             "state" => {
-                let Some(state) = field("state") else {
+                if message.get("state").is_none() {
                     return self.error(format!("Process {id}: a state message needs a `state`"));
-                };
-                // (Its `version` and `ack` are for a front: buche keeps the
-                // ui's state itself, `sync: "local"`, and counts its own.)
-                self.to_ui(json!({ "type": "initial_state", "state": state }));
+                }
+                self.emit_down(message);
             }
             "patch" => {
-                let Some(patch) = field("patch").filter(Value::is_array) else {
+                if !message.get("patch").is_some_and(Value::is_array) {
                     return self.error(format!("Process {id}: a patch message needs a `patch` (a JSON Patch)"));
-                };
-                self.to_ui(json!({ "type": "state_diff", "patch": patch }));
+                }
+                self.emit_down(message);
             }
+            // Libraries are for the viewer: declared from here, whatever
+            // stage this is (the proofs are this process's).
             "library" => match library_message(&message) {
                 Ok(declaration) => {
                     let from = protocol::view_addr(&id, UI_VIEW);
@@ -287,14 +356,17 @@ impl Router {
                 }
                 Err(err) => self.error(format!("Process {id}: {err}")),
             },
-            // The terminal is the only consumer: the end of the data means
-            // nothing more to it than the process's own end will.
-            "close" => {}
-            "stop" => {
-                if message.get("stream").and_then(Value::as_str) == Some("feedback") {
-                    self.feedback.set(false);
-                }
-            }
+            "close" => match message.get("stream").and_then(Value::as_str).unwrap_or("data") {
+                "feedback" => self.to_upstream(message),
+                _ => self.emit_down(message),
+            },
+            "stop" => match message.get("stream").and_then(Value::as_str).unwrap_or("data") {
+                // It no longer takes feedback.
+                "feedback" => self.feedback.set(false),
+                _ => self.to_upstream(message),
+            },
+            // Feedback, for the stage before.
+            "message" => self.to_upstream(message),
             "" => self.error(format!("Process {id}: a message on fd {CHANNEL_FD} needs a `type`")),
             other => self.error(format!(
                 "Process {id}: {other:?} messages are not supported yet on fd {CHANNEL_FD}"
@@ -302,33 +374,233 @@ impl Router {
         }
     }
 
-    /// A message from the terminal for the process's `$ui` view.
-    pub fn feedback(&self, msg: &Value) {
-        let takes = self.feedback.get() && self.claimant.borrow().as_ref().is_some_and(|c| c.feedback);
-        if !takes {
+    /// Data from this stage (or passed around it): to the next stage, or,
+    /// for the last one, to its `$ui`.
+    fn emit_down(&self, mut message: Value) {
+        let down = self.downstream.borrow().clone();
+        if let Some(down) = down {
+            if message.get("from").is_none() {
+                message["from"] = self.address();
+            }
+            return down.from_upstream(message);
+        }
+        match kind_of(&message) {
+            "component" => self.to_ui(json!({
+                "type": "component", "name": message["name"], "code": message["code"],
+            })),
+            // (Its `version` and `ack` are for a front: buche keeps the ui's
+            // state itself, `sync: "local"`, and counts its own.)
+            "state" => self.to_ui(json!({ "type": "initial_state", "state": message["state"] })),
+            "patch" => self.to_ui(json!({ "type": "state_diff", "patch": message["patch"] })),
+            // (The end of the data means nothing more to the terminal than
+            // the process's own end will.)
+            _ => {}
+        }
+    }
+
+    /// Feedback from this stage (or passed around it), for the stage before.
+    fn to_upstream(&self, mut message: Value) {
+        if let Some(up) = self.upstream() {
+            if message.get("from").is_none() {
+                message["from"] = self.address();
+            }
+            up.from_downstream(message);
+        }
+    }
+
+    /// Data from the stage before: delivered as the claimant asked (see its
+    /// ack), held until there is one.
+    fn from_upstream(&self, message: Value) {
+        let claimant = self.claimant.borrow();
+        let Some(c) = claimant.as_ref() else {
+            drop(claimant);
+            // (A whole state makes the states and patches before it moot:
+            // an unaware stage, which never claims, holds one state.)
+            let mut inbox = self.inbox.borrow_mut();
+            if kind_of(&message) == "state" {
+                inbox.retain(|m| !matches!(kind_of(m), "state" | "patch"));
+            }
+            return inbox.push(message);
+        };
+        let kind = kind_of(&message);
+        if c.passthrough && kind == "component" {
+            drop(claimant);
+            return self.emit_down(message);
+        }
+        if !c.reads {
             return;
         }
+        let (updates, delivered) = (c.updates.clone(), self.delivered.get());
+        drop(claimant);
+        match kind {
+            "state" => {
+                *self.upstream_state.borrow_mut() = Some(message["state"].clone());
+                if updates == "none" && delivered {
+                    return;
+                }
+                self.delivered.set(true);
+                self.write(&message);
+            }
+            "patch" => {
+                let mut state = self.upstream_state.borrow_mut();
+                if let Some(doc) = state.as_mut()
+                    && let Err(err) = apply_patch(doc, message["patch"].as_array().map_or(&[], Vec::as_slice))
+                {
+                    let id = self.id().to_owned();
+                    self.error(format!("Process {id}: a patch from upstream does not apply: {err}"));
+                    *state = None;
+                }
+                match updates.as_str() {
+                    "none" if delivered => {}
+                    "patch" if delivered => self.write(&message),
+                    // The whole state (to a new claimant, or for "full").
+                    _ => {
+                        let Some(doc) = state.clone() else { return };
+                        let mut full = json!({ "type": "state", "state": doc, "from": message["from"] });
+                        for key in ["version", "settled"] {
+                            if let Some(v) = message.get(key) {
+                                full[key] = v.clone();
+                            }
+                        }
+                        self.delivered.set(true);
+                        self.write(&full);
+                    }
+                }
+            }
+            _ => self.write(&message),
+        }
+    }
+
+    /// Feedback from the stage after (or from the terminal: see feedback):
+    /// to the claimant, or around it.
+    fn from_downstream(&self, message: Value) {
+        let claimant = self.claimant.borrow();
+        let Some(c) = claimant.as_ref() else { return };
+        // (`close feedback` is for whoever is there.)
+        if kind_of(&message) == "close" {
+            drop(claimant);
+            return self.write(&message);
+        }
+        if c.passthrough {
+            drop(claimant);
+            return self.to_upstream(message);
+        }
+        if c.feedback && self.feedback.get() {
+            drop(claimant);
+            self.write(&message);
+        }
+    }
+
+    /// A message from the terminal for the process's `$ui` view.
+    pub fn feedback(&self, msg: &Value) {
         match msg.get("type").and_then(Value::as_str) {
             // A commit's patch is the UI's own (buche keeps it); its message
             // is the process's.
             Some("commit") => {
                 if let Some(data) = msg.get("message") {
-                    let mut out = json!({ "type": "message", "data": data });
+                    let mut out = json!({ "type": "message", "data": data, "from": ["$term"] });
                     if let Some(seq) = msg.get("seq") {
                         out["seq"] = seq.clone();
                     }
-                    self.write(&out);
+                    self.from_downstream(out);
                 }
             }
             // What the page reports: a component that failed.
             Some("data") => {
                 if let Some(data) = msg.get("data").filter(|d| d.get("type") == Some(&json!("ui_error"))) {
-                    self.write(data);
+                    self.from_downstream(data.clone());
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Apply a JSON Patch (RFC 6902) to `doc`, in place (all of it, or none).
+pub fn apply_patch(doc: &mut Value, patch: &[Value]) -> Result<(), String> {
+    let mut out = doc.clone();
+    for op in patch {
+        let path = op
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("an operation needs a `path`")?;
+        let value = || op.get("value").cloned().ok_or_else(|| format!("{path}: no `value`"));
+        match op.get("op").and_then(Value::as_str) {
+            Some("add") => add(&mut out, path, value()?)?,
+            Some("remove") => drop(remove(&mut out, path)?),
+            Some("replace") => {
+                remove(&mut out, path)?;
+                add(&mut out, path, value()?)?;
+            }
+            Some("move") => {
+                let from = op.get("from").and_then(Value::as_str).ok_or("move: no `from`")?;
+                let moved = remove(&mut out, from)?;
+                add(&mut out, path, moved)?;
+            }
+            Some("copy") => {
+                let from = op.get("from").and_then(Value::as_str).ok_or("copy: no `from`")?;
+                let copied = out.pointer(from).cloned().ok_or_else(|| format!("{from}: not found"))?;
+                add(&mut out, path, copied)?;
+            }
+            Some("test") => {
+                if out.pointer(path) != Some(&value()?) {
+                    return Err(format!("{path}: test failed"));
+                }
+            }
+            other => return Err(format!("unknown op {other:?}")),
+        }
+    }
+    *doc = out;
+    Ok(())
+}
+
+/// `path`'s parent and last token, unescaped.
+fn split(path: &str) -> Result<(&str, String), String> {
+    let at = path.rfind('/').ok_or_else(|| format!("{path:?}: not a JSON Pointer"))?;
+    Ok((&path[..at], path[at + 1..].replace("~1", "/").replace("~0", "~")))
+}
+
+fn add(doc: &mut Value, path: &str, value: Value) -> Result<(), String> {
+    if path.is_empty() {
+        *doc = value;
+        return Ok(());
+    }
+    let (parent, key) = split(path)?;
+    match doc.pointer_mut(parent) {
+        Some(Value::Object(map)) => {
+            map.insert(key, value);
+        }
+        Some(Value::Array(items)) => {
+            let at = if key == "-" {
+                items.len()
+            } else {
+                key.parse().map_err(|_| format!("{path}: bad index"))?
+            };
+            if at > items.len() {
+                return Err(format!("{path}: out of bounds"));
+            }
+            items.insert(at, value);
+        }
+        _ => return Err(format!("{path}: no parent")),
+    }
+    Ok(())
+}
+
+fn remove(doc: &mut Value, path: &str) -> Result<Value, String> {
+    if path.is_empty() {
+        return Ok(std::mem::take(doc));
+    }
+    let (parent, key) = split(path)?;
+    let removed = match doc.pointer_mut(parent) {
+        Some(Value::Object(map)) => map.remove(&key),
+        Some(Value::Array(items)) => key
+            .parse::<usize>()
+            .ok()
+            .filter(|&i| i < items.len())
+            .map(|i| items.remove(i)),
+        _ => None,
+    };
+    removed.ok_or_else(|| format!("{path}: not found"))
 }
 
 /// A `library` of the new protocol (files are blob references: `{"$blob":
@@ -365,6 +637,23 @@ pub fn library_message(message: &Value) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patches() {
+        let mut doc = json!({ "a": [1, 2], "b": { "c/d": 1 } });
+        let patch = json!([
+            { "op": "add", "path": "/a/-", "value": 3 },
+            { "op": "replace", "path": "/b/c~1d", "value": 2 },
+            { "op": "move", "from": "/a/0", "path": "/first" },
+            { "op": "remove", "path": "/a/0" },
+            { "op": "test", "path": "/a", "value": [3] },
+        ]);
+        apply_patch(&mut doc, patch.as_array().unwrap()).unwrap();
+        assert_eq!(doc, json!({ "a": [3], "b": { "c/d": 2 }, "first": 1 }));
+        let bad = json!([{ "op": "add", "path": "/a/-", "value": 4 }, { "op": "remove", "path": "/x" }]);
+        assert!(apply_patch(&mut doc, bad.as_array().unwrap()).is_err());
+        assert_eq!(doc["a"], json!([3]));
+    }
 
     #[test]
     fn library_shapes() {
