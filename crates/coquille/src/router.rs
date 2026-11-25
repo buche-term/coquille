@@ -46,8 +46,10 @@ const MAX_LINE: usize = 16 << 20;
 pub fn greeting(id: &str, child_end: &OwnedFd, salt: &str, command: Option<&str>) -> Value {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let socket = if unsafe { libc::fstat(child_end.as_raw_fd(), &mut st) } == 0 {
-        #[allow(clippy::unnecessary_cast)] // (Not u64 everywhere.)
-        let socket = json!([st.st_dev as u64, st.st_ino as u64]);
+        // (dev_t is signed on some systems, and -1 for sockets on macOS:
+        // as is, it compares equal with what Python's os.fstat says.)
+        #[allow(clippy::unnecessary_cast)]
+        let socket = json!([st.st_dev as i64, st.st_ino as u64]);
         socket
     } else {
         Value::Null
@@ -268,21 +270,15 @@ impl Router {
                 let Some(state) = field("state") else {
                     return self.error(format!("Process {id}: a state message needs a `state`"));
                 };
-                let mut out = json!({ "type": "initial_state", "state": state });
-                if let Some(version) = field("version").filter(Value::is_u64) {
-                    out["version"] = version;
-                }
-                self.to_ui(out);
+                // (Its `version` and `ack` are for a front: buche keeps the
+                // ui's state itself, `sync: "local"`, and counts its own.)
+                self.to_ui(json!({ "type": "initial_state", "state": state }));
             }
             "patch" => {
                 let Some(patch) = field("patch").filter(Value::is_array) else {
                     return self.error(format!("Process {id}: a patch message needs a `patch` (a JSON Patch)"));
                 };
-                let mut out = json!({ "type": "state_diff", "patch": patch });
-                if let Some(version) = field("version").filter(Value::is_u64) {
-                    out["version"] = version;
-                }
-                self.to_ui(out);
+                self.to_ui(json!({ "type": "state_diff", "patch": patch }));
             }
             "library" => match library_message(&message) {
                 Ok(declaration) => {
