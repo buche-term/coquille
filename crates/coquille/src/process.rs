@@ -2,8 +2,8 @@
 //!  - a PTY for stdin/stdout/stderr (or pipes, in pipelines);
 //!  - fd 3, the new protocol's channel (both ways; see router.rs), its
 //!    greeting in $BUCHE_CHANNEL;
-//!  - fd 4, data out (JSON lines for its GUI, its `$frame`);
-//!  - fd 5, its control channel (protocol messages, both ways).
+//!  - $BUCHE_FD (3) names it, as buche names cq's;
+//!  - (fds 4 and 5, the old data and control channels, are closed in the child).
 //!
 //! Its output comes out of `events()` as protocol messages.
 //!
@@ -259,13 +259,29 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    /// Put plain references in place of the `$blob` specs in `value`, a state or a patch of the
+    /// process's, whose stage `router` is, drawn in the ui of process `drawn_by` (see blob.rs).
+    pub(crate) async fn resolve_blobs(&self, value: &mut Value, router: std::rc::Weak<crate::router::Router>, drawn_by: &str) -> anyhow::Result<()> {
+        let Some(libraries) = &self.libraries else { anyhow::bail!("blobs are not supported here") };
+        if self.parent_salt.is_some() {
+            anyhow::bail!("blobs are not supported in a shell run in a shell yet");
+        }
+        let owner = crate::blob::Owner { process: &self.shared.process_id, scope: format!("{drawn_by}:ui"), salt: &self.salt, router };
+        libraries.blobs.resolve(value, &owner).await
+    }
+
+    /// The blobs this shell serves, if it serves any.
+    pub(crate) fn blobs(&self) -> Option<&crate::blob::Blobs> {
+        self.libraries.as_deref().map(|l| &l.blobs)
+    }
+
     fn error(&self, message: String) {
         self.shared.emit(protocol::error(&anyhow::anyhow!(message)));
     }
 
     /// A message on fd 5, from the process: re-addressed under this one,
     /// checked, and passed on (to the terminal, or to the shell).
-    async fn on_control(&self, mut message: Value) {
+    pub(crate) async fn on_control(&self, mut message: Value) {
         let id = &self.shared.process_id;
         // A process's `from` must start with ["$proc"] (strict). This
         // process's address (["cq", id]) is spliced in right after it, so a
@@ -348,7 +364,14 @@ impl Control {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("library declarations are not supported here"))?;
             let (id, files) = verify_library(message, &self.salt).await?;
-            forward_library(&id, files, libraries, self.parent_salt.as_deref())
+            let mut declaration = forward_library(&id, files, libraries, self.parent_salt.as_deref())?;
+            // (Passed on as they are: where it's for, under a relaying process; its import map.)
+            for key in ["scope", "import_map"] {
+                if let Some(v) = message.get(key) {
+                    declaration[key] = v.clone();
+                }
+            }
+            Ok::<_, anyhow::Error>(declaration)
         }
         .await;
         match result {
@@ -431,6 +454,7 @@ impl Process {
             parent_ends.push(parent);
         }
         let channel_child = map[3];
+        let (dataout_child, control_child) = (map[4], map[5]);
         let [channel_p, dataout_p, control_p]: [OwnedFd; 3] = parent_ends.try_into().unwrap();
 
         for redirect in &redirects {
@@ -467,6 +491,13 @@ impl Process {
             stdout_r = None;
         }
 
+        // fds 4 and 5 (the old data and control channels) are no more: closed in the child,
+        // unless a redirection put something there.
+        let unused: Vec<i32> = [(4, dataout_child), (5, control_child)]
+            .into_iter()
+            .filter(|&(fd, end)| map[fd] == end)
+            .map(|(fd, _)| fd as i32)
+            .collect();
         let salt = new_salt();
         // The greeting, if fd 3 is still the channel (a redirection may have
         // sent it elsewhere).
@@ -496,19 +527,25 @@ impl Process {
             .envs([
                 ("TERM", "xterm-256color".to_owned()),
                 ("COLORTERM", "truecolor".to_owned()),
-                ("BUCHE_CONTROL_FD", "5".to_owned()),
                 ("BUCHE_PTY_COLS", cols.to_string()),
                 ("BUCHE_PTY_ROWS", rows.to_string()),
                 ("BUCHE_HISTORY_FILE", history_file().to_string_lossy().into_owned()),
                 (LIB_SALT_ENV, salt.clone()),
             ])
             .current_dir(&cwd);
+        command.env_remove("BUCHE_CONTROL_FD");
         match &greeting {
-            Some(greeting) => command.env(router::GREETING_ENV, greeting),
-            None => command.env_remove(router::GREETING_ENV),
+            Some(greeting) => command.env(router::GREETING_ENV, greeting).env("BUCHE_FD", "3"),
+            None => command.env_remove(router::GREETING_ENV).env_remove("BUCHE_FD"),
         };
         unsafe {
-            command.pre_exec(move || child_setup(&map));
+            command.pre_exec(move || {
+                child_setup(&map)?;
+                for &fd in &unused {
+                    libc::close(fd);
+                }
+                Ok(())
+            });
         }
         let child = command.spawn();
         // The child has them now (or never will).
@@ -647,8 +684,13 @@ impl Process {
             }
             let _ = stop_tx.send(());
             let _ = pty_task.await;
-            let code = status.ok().and_then(|s| s.code());
-            let outcome = protocol::outcome(code == Some(0), Some(code.unwrap_or(0).into()));
+            // (Killed by a signal, it has no code: what killed it, instead.)
+            let status = status.ok();
+            let code = status.and_then(|s| s.code());
+            let mut outcome = protocol::outcome(code == Some(0), code.map(Into::into));
+            if let Some(signal) = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s)) {
+                outcome["signal"] = json!(signal);
+            }
             shared.emit(protocol::close(process_addr(&shared.process_id), outcome));
             shared.tx.borrow_mut().take();
             let _ = exited_tx.send(true);
@@ -730,7 +772,12 @@ impl Process {
     }
 
     /// Send a message on the control channel (fd 5).
+    /// Tell the process something: on its channel (fd 3), if it claimed it; else on the old
+    /// control socket (which it no longer has: nothing).
     pub fn write_control(&self, value: &Value) {
+        if self.router.as_ref().is_some_and(|r| r.tell(value)) {
+            return;
+        }
         let _ = self.control.send(json_line(value));
     }
 

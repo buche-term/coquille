@@ -8,9 +8,10 @@
 //! with the output (each line shell-quoted, joined with spaces) in place of
 //! the selection — or, with --submit, submits the resulting command line.
 //! It addresses the shell (["$shell"]), so it must be one of coquille's
-//! control-commands.
+//! control-commands. It says so on its channel (fd $BUCHE_FD, 3: coquille's
+//! router passes what is for the shell on), after its ack.
 //!
-//! Outside of buche (no control channel), it prints what it would insert.
+//! Outside of buche (no channel), it prints what it would insert.
 //!
 //! Positions (--start, --end, and the selection in $CQ_CURRENT_COMMAND) are
 //! in UTF-16 code units, as buche counts them.
@@ -23,7 +24,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use coquille::channel::{control_fd, write_line};
+use coquille::channel::write_line;
 use coquille::util::{address_of, expand_user, qualify, unqualify, utf16_len, utf16_to_byte};
 use coquille::words::{quote, units, unquote};
 use serde_json::{Value, json};
@@ -157,6 +158,19 @@ fn split_lines(text: &str) -> Vec<String> {
         rest = &rest[i + len..];
     }
     lines
+}
+
+/// Our channel to the shell (fd $BUCHE_FD), its ack written; None outside of buche.
+fn channel() -> Option<RawFd> {
+    let fd: RawFd = std::env::var("BUCHE_FD").ok()?.parse().ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    // (No feedback, nothing read: what we have to say goes up, that's all.)
+    let ack = json!({ "protocol": 1, "pid": std::process::id(), "feedback_down": false });
+    write_line(fd, &ack.to_string());
+    Some(fd)
 }
 
 fn send(fd: RawFd, message: &Value) {
@@ -340,8 +354,9 @@ fn run(cli: Cli) -> Result<i32, String> {
     }
     let selection: String = chars[start..end].iter().collect();
     let command = substitute(&cli.command, &selection, None);
-    let control = control_fd();
-    let outcome = run_command(&command, control)?;
+    let control = channel();
+    // (The picker gets no channel of its own: it draws on the terminal.)
+    let outcome = run_command(&command, None)?;
     eprint!("{}", outcome.stderr);
 
     // Each line of output is shell-quoted; lines are joined with a space.

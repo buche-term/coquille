@@ -1,18 +1,25 @@
-//! coquille (`cq`): a shell for the buche terminal. It speaks buche's driver
-//! protocol (JSON lines) on its control channel (fd $BUCHE_CONTROL_FD), or on
-//! stdin/stdout.
+//! coquille (`cq`): a shell for the buche terminal. It speaks buche's protocol (JSON lines)
+//! on the fd $BUCHE_FD names (3 if unset, when it's a socket): an ack, buche's welcome, then
+//! its view as a state and patches (see view.rs); buche answers with what the user does.
+//!
+//! Without buche: `--stdout` prints the shell's own messages (its cells, as they were said to
+//! the old terminal), and `--view` the view's protocol messages; both read requests on stdin.
 
+use std::os::fd::RawFd;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use coquille::Shell;
-use coquille::channel::{control_fd_var, json_lines};
+use coquille::channel::json_lines;
 use coquille::fdio::{FdStream, dup_cloexec};
 use coquille::protocol::SELF;
 use coquille::util::terminal_size;
+use coquille::view::{COLS, ROWS, View};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "cq", version, about = "A shell for the Buche terminal")]
@@ -25,32 +32,46 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     play: Option<PathBuf>,
 
-    /// Output to stdout instead of the control file descriptor (fd 5)
+    /// Print the shell's own messages on stdout (no view), reading requests on stdin
     #[arg(long)]
     stdout: bool,
+
+    /// Print the view's protocol messages on stdout (no handshake), reading buche's on stdin
+    #[arg(long)]
+    view: bool,
 }
 
-/// Read JSON lines from `input` into `tx` (lines that aren't JSON are
-/// skipped).
+/// How often terminal output is drawn, at most, during a burst.
+const FRAME: Duration = Duration::from_millis(33);
+
+/// buche's channel: the fd $BUCHE_FD names, if open; or fd 3 if $BUCHE_FD is unset and it is
+/// a socket.
+fn buche_fd() -> Option<RawFd> {
+    let open = |fd: RawFd| {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st)
+    };
+    match std::env::var("BUCHE_FD") {
+        Ok(v) => {
+            let fd = v.parse().ok()?;
+            open(fd).map(|_| fd)
+        }
+        Err(_) => open(3)
+            .filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFSOCK)
+            .map(|_| 3),
+    }
+}
+
+/// Read JSON lines from `input` into `tx` (lines that aren't JSON are skipped).
 async fn read_messages(input: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<Value>) {
     json_lines(input, |message| std::future::ready(tx.send(message).is_ok())).await
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
-    let control_fd = control_fd_var();
-
-    // The control fd is used for output (unless --stdout is given) and for
-    // input (unless --play or -c is given).
-    let control_output = control_fd.filter(|_| !cli.stdout);
-    let control_input = control_fd.filter(|_| cli.play.is_none() && cli.command.is_none());
-
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let mut output: Box<dyn AsyncWrite + Unpin> = match control_output {
-        Some(fd) => Box::new(FdStream::new(dup_cloexec(fd)?)?),
-        None => Box::new(tokio::io::stdout()),
-    };
-    let writer = tokio::task::spawn_local(async move {
-        while let Some(message) = out_rx.recv().await {
+/// A task writing each message it gets as a line on `output`.
+fn writer(mut output: Box<dyn AsyncWrite + Unpin>) -> (mpsc::UnboundedSender<Value>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let task = tokio::task::spawn_local(async move {
+        while let Some(message) = rx.recv().await {
             let mut line = serde_json::to_vec(&message).unwrap_or_default();
             line.push(b'\n');
             if output.write_all(&line).await.is_err() || output.flush().await.is_err() {
@@ -58,28 +79,150 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
     });
+    (tx, task)
+}
 
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let fd = buche_fd().filter(|_| !cli.stdout && !cli.view);
+
+    // Requests for the shell: the command given, a file played, or what buche (or stdin) says
+    // (through the view, unless --stdout).
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Value>();
-    if let Some(text) = cli.command {
-        // Submit the command the way the terminal would: a `command` message
-        // for the shell itself.
+    let (shell_tx, mut shell_rx) = mpsc::unbounded_channel::<Value>();
+    // What the other side says (buche, or stdin), raw.
+    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<Value>();
+
+    let output: Box<dyn AsyncWrite + Unpin> = match fd {
+        Some(fd) => Box::new(FdStream::new(dup_cloexec(fd)?)?),
+        None => Box::new(tokio::io::stdout()),
+    };
+    let (out, out_task) = writer(output);
+    let input: Box<dyn AsyncRead + Unpin> = match fd {
+        Some(fd) => Box::new(FdStream::new(dup_cloexec(fd)?)?),
+        None => Box::new(tokio::io::stdin()),
+    };
+
+    if let Some(text) = &cli.command {
+        // Submit the command the way the terminal would.
         let _ = in_tx.send(json!({ "type": "command", "action": { "builtin": "submit" }, "to": SELF, "text": text }));
-        drop(in_tx); // (Nothing else comes.)
-    } else if let Some(play) = cli.play {
-        let file = tokio::fs::File::open(&play)
+    } else if let Some(play) = &cli.play {
+        let file = tokio::fs::File::open(play)
             .await
             .map_err(|e| anyhow::anyhow!("{}: {e}", play.display()))?;
-        tokio::task::spawn_local(read_messages(file, in_tx));
-    } else if let Some(fd) = control_input {
-        tokio::task::spawn_local(read_messages(FdStream::new(dup_cloexec(fd)?)?, in_tx));
-    } else {
-        tokio::task::spawn_local(read_messages(tokio::io::stdin(), in_tx));
+        tokio::task::spawn_local(read_messages(file, in_tx.clone()));
+    }
+    let reading = cli.command.is_none() && cli.play.is_none();
+    if reading || fd.is_some() {
+        tokio::task::spawn_local(read_messages(input, peer_tx));
     }
 
-    let (cols, rows) = terminal_size(libc::STDOUT_FILENO);
-    let shell = Shell::new(out_tx, cols, rows);
+    let (cols, rows) = if cli.stdout {
+        terminal_size(libc::STDOUT_FILENO)
+    } else {
+        (COLS, ROWS)
+    };
+    let shell = Shell::new(shell_tx, cols, rows);
+    // (buche measures new commands' cells: they start at that size.)
+    shell.set_measured(fd.is_some());
+
+    // (Requests go on only while reading: otherwise the shell's input ends with what was given.)
+    let requests = reading.then_some(in_tx);
+    if cli.stdout {
+        // The shell's messages as they are; requests from stdin as they are.
+        let relay = tokio::task::spawn_local(async move {
+            loop {
+                tokio::select! {
+                    m = shell_rx.recv() => match m {
+                        Some(m) => { let _ = out.send(m); }
+                        None => return,
+                    },
+                    Some(m) = peer_rx.recv(), if reading => {
+                        if let Some(tx) = &requests { let _ = tx.send(m); }
+                    }
+                }
+            }
+        });
+        shell.run(in_rx).await;
+        let _ = relay.await;
+        let _ = out_task.await;
+        return Ok(());
+    }
+
+    // The handshake: our ack, then buche's welcome (what comes before it is not for us).
+    if fd.is_some() {
+        let _ = out.send(json!({ "protocol": 1, "pid": std::process::id() }));
+        loop {
+            match peer_rx.recv().await {
+                Some(m) if m["type"] == "welcome" => break,
+                Some(_) => continue,
+                None => anyhow::bail!("buche closed the channel before its welcome"),
+            }
+        }
+    }
+
+    let mut view = View::new();
+    let _ = out.send(json!({ "type": "state", "state": view.state() }));
+    let relay = tokio::task::spawn_local(async move {
+        let mut last = Instant::now() - FRAME;
+        let mut peer_open = true;
+        loop {
+            let (pending, only_frames) = view.pending();
+            let due = if only_frames { last + FRAME } else { Instant::now() };
+            tokio::select! {
+                biased;
+                m = shell_rx.recv() => match m {
+                    Some(m) => view.outgoing(&m),
+                    None => break,
+                },
+                m = peer_rx.recv(), if peer_open => match m {
+                    Some(m) if m["type"] == "message" => {
+                        let scope: Vec<String> = m["scope"].as_array().into_iter().flatten()
+                            .filter_map(|s| s.as_str().map(str::to_owned)).collect();
+                        view.incoming(&scope, &m["data"]);
+                    }
+                    // (A library file's content, by hash: the shell reads it again, if it vouched for
+                    // it; its answer comes back as a `library_content` (view.rs).)
+                    // (A blob's bytes, by range, for a scope (`req`: blob.rs); else a library
+                    // file's whole content.)
+                    Some(m) if m["type"] == "want" && m.get("req").is_some() => {
+                        if let Some(tx) = &requests {
+                            let _ = tx.send(json!({ "type": "blob_fetch", "to": SELF, "hash": m["hash"], "range": m["range"], "req": m["req"], "scope": m["scope"] }));
+                        }
+                    }
+                    Some(m) if m["type"] == "want" => {
+                        if let (Some(tx), Some(hash)) = (&requests, m["hash"].as_str()) {
+                            let _ = tx.send(json!({ "type": "library_fetch", "to": SELF, "hash": hash, "request_id": hash }));
+                        }
+                    }
+                    Some(m) if m["type"] == "close" => {
+                        if let Some(tx) = &requests { let _ = tx.send(json!({ "type": "shutdown", "to": SELF })); }
+                    }
+                    Some(_) => {}
+                    None => {
+                        peer_open = false;
+                        if let Some(tx) = &requests { let _ = tx.send(json!({ "type": "shutdown", "to": SELF })); }
+                    }
+                },
+                _ = tokio::time::sleep_until(due), if pending => {
+                    for m in view.flush() {
+                        let _ = out.send(m);
+                    }
+                    last = Instant::now();
+                }
+            }
+            for request in view.take_requests() {
+                if let Some(tx) = &requests {
+                    let _ = tx.send(request);
+                }
+            }
+        }
+        for m in view.flush() {
+            let _ = out.send(m);
+        }
+    });
     shell.run(in_rx).await;
-    let _ = writer.await;
+    let _ = relay.await;
+    let _ = out_task.await;
     Ok(())
 }
 
@@ -91,8 +234,7 @@ fn main() {
         .expect("tokio runtime");
     let local = tokio::task::LocalSet::new();
     match local.block_on(&runtime, run(cli)) {
-        // (Without waiting for what is still running: daemons, a stuck
-        // reader...)
+        // (Without waiting for what is still running: daemons, a stuck reader...)
         Ok(()) => std::process::exit(0),
         Err(err) => {
             eprintln!("cq: {err:#}");

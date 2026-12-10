@@ -17,7 +17,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_local};
 
 use crate::approval::approve;
@@ -41,6 +41,9 @@ use crate::words::word_before;
 
 /// How many runs are remembered, to be run again (see Shell::rerun).
 const MAX_RUNS: usize = 1000;
+
+/// How long a new command waits for its terminal to say what its cell holds (see startup_size).
+const STARTUP_SIZE_WAIT: Duration = Duration::from_millis(300);
 
 /// The views of a process that are the shell's (not its child's): its
 /// placeholder, terminal and frame.
@@ -76,6 +79,8 @@ struct Run {
     delegations: Rc<RefCell<Delegations>>,
     /// Its processes (its stages'), until they have all ended.
     procs: RefCell<Vec<Rc<Process>>>,
+    /// Its terminal's size, as the terminal last measured it (what a rerun starts with).
+    size: Cell<Option<(u16, u16)>>,
 }
 
 /// A daemon: a process run along with the shell (see `daemons`).
@@ -237,8 +242,15 @@ struct Expanded {
 }
 
 pub struct Shell {
-    cols: u16,
-    rows: u16,
+    /// The size new commands' terminals start with (the terminal says what fits: see
+    /// handle_resize).
+    cols: Cell<u16>,
+    rows: Cell<u16>,
+    /// Whether a terminal measures new commands' cells (buche does): their processes then
+    /// start once it said what fits there (see startup_size), not at a guess.
+    measured: Cell<bool>,
+    /// Processes waiting for their terminal's first measure before they start.
+    size_waiters: RefCell<HashMap<String, oneshot::Sender<(u16, u16)>>>,
     /// The environment coquille started in: each load of the configuration
     /// starts over from it (see apply_config_unchecked).
     original_env: HashMap<String, String>,
@@ -321,8 +333,10 @@ impl Shell {
     pub fn new(out: mpsc::UnboundedSender<Message>, cols: u16, rows: u16) -> Rc<Self> {
         let original_env: HashMap<String, String> = std::env::vars().collect();
         Rc::new(Shell {
-            cols,
-            rows,
+            cols: Cell::new(cols),
+            rows: Cell::new(rows),
+            measured: Cell::new(false),
+            size_waiters: RefCell::default(),
             env: RefCell::new(original_env.clone().into_iter().collect()),
             original_env,
             out: RefCell::new(Some(out)),
@@ -517,6 +531,7 @@ impl Shell {
             }
             "configure" => self.handle_configure(&msg),
             "library_fetch" => self.handle_library_fetch(&msg).await,
+            "blob_fetch" => self.handle_blob_fetch(&msg).await,
             _ => {}
         }
         Ok(())
@@ -542,6 +557,9 @@ impl Shell {
     /// it. A `text` (terminal input) for a direct child likewise goes to its
     /// stdin, not to its control channel.
     fn deliver(self: &Rc<Self>, msg: &Message, id: &str, rest: &[String]) {
+        if kind(msg) == "resize" && matches!(rest, [] | [_]) {
+            self.measure(id, msg);
+        }
         let Some(proc) = self.processes.borrow().get(id).cloned() else {
             return;
         };
@@ -590,6 +608,43 @@ impl Shell {
             Err(err) => json!({ "error": err.to_string() }),
         };
         self.emit(merged(answer, fields));
+    }
+
+    /// The terminal asks for bytes of a blob a process's state referred to (see blob.rs): read
+    /// them (a file, inline content), or ask the process holding the stream, which answers on its
+    /// channel.
+    async fn handle_blob_fetch(self: &Rc<Self>, msg: &Message) {
+        use crate::blob::{Blobs, Fetched, MAX_RANGE};
+        let req = msg.get("req").map_or(String::new(), |r| r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+        let hash = msg.get("hash").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let scope = msg.get("scope").and_then(Value::as_str).unwrap_or_default();
+        let range = msg.get("range").and_then(Value::as_array);
+        let start = range.and_then(|r| r.first()).and_then(Value::as_u64).unwrap_or(0);
+        let end = range.and_then(|r| r.get(1)).and_then(Value::as_u64).unwrap_or(start + MAX_RANGE).min(start + MAX_RANGE);
+        let answer = |fields: serde_json::Map<String, Value>| {
+            let mut out = json!({ "req": req, "hash": hash });
+            out.as_object_mut().unwrap().extend(fields);
+            protocol::to_term("blob_content", SELF, out)
+        };
+        let blobs = &self.libraries.blobs;
+        match blobs.fetch(&hash, start, end, scope).await {
+            Ok(Fetched::Data { offset, data, size, mimetype }) => {
+                self.emit(answer(Blobs::answer_fields(offset, &data, Some(size), mimetype.as_deref())));
+            }
+            Ok(Fetched::Stream { router, name }) => {
+                blobs.waiting(&req, &hash);
+                if !router.tell(&json!({ "type": "want", "blob": name, "range": [start, end], "id": req })) {
+                    let mut f = serde_json::Map::new();
+                    f.insert("error".into(), json!("its process isn't listening on its channel"));
+                    self.emit(answer(f));
+                }
+            }
+            Err(err) => {
+                let mut f = serde_json::Map::new();
+                f.insert("error".into(), json!(err.to_string()));
+                self.emit(answer(f));
+            }
+        }
     }
 
     // The daemons
@@ -1265,11 +1320,73 @@ impl Shell {
         ));
     }
 
+    /// What a terminal measured process `id`'s cell holds (a `resize`): what it waits for
+    /// to start (see startup_size), and what it starts with again when it's rerun.
+    fn measure(&self, id: &str, msg: &Message) {
+        let dim = |name| {
+            msg.pointer(&format!("/pty/{name}"))
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 1000) as u16)
+        };
+        let (Some(cols), Some(rows)) = (dim("width"), dim("height")) else { return };
+        if let Some(run) = self.runs.borrow().get(id) {
+            run.size.set(Some((cols, rows)));
+        }
+        if let Some(waiter) = self.size_waiters.borrow_mut().remove(id) {
+            let _ = waiter.send((cols, rows));
+        }
+    }
+
+    /// Have new commands wait for their terminal's measure before they start (see
+    /// startup_size): when there is a terminal to measure them.
+    pub fn set_measured(&self, measured: bool) {
+        self.measured.set(measured);
+    }
+
+    /// The size process `id`'s PTY starts with: what its cell holds. Its cell is declared
+    /// before it starts, and the terminal measures it as it shows it: that's waited for (a
+    /// little: STARTUP_SIZE_WAIT at most), so the program starts with the right size rather
+    /// than learning it from a SIGWINCH it may not heed. A rerun has its cell's last size;
+    /// without a terminal to measure it, or past the wait, what the window last said fits.
+    async fn startup_size(&self, id: &str, run: &Run) -> (u16, u16) {
+        let fallback = (self.cols.get(), self.rows.get());
+        if let Some(size) = run.size.get() {
+            return size;
+        }
+        if !self.measured.get() {
+            return fallback;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.size_waiters.borrow_mut().insert(id.to_owned(), tx);
+        let size = tokio::time::timeout(STARTUP_SIZE_WAIT, rx).await;
+        self.size_waiters.borrow_mut().remove(id);
+        match size {
+            Ok(Ok(size)) => {
+                run.size.set(Some(size));
+                size
+            }
+            _ => fallback,
+        }
+    }
+
     /// Resize of one of our cells, e.g. from the terminal after a user drag:
     ///   to: ["$proc", "cq", <id>], pty: {width, height}
     /// The PTY resize is what raises SIGWINCH in the child.
     fn handle_resize(&self, msg: &Message) {
         let Some(to) = address_of(msg.get("to")) else { return };
+        // (To the shell itself: the size its new commands start with.)
+        if to.len() == 2 {
+            let dim = |name| {
+                msg.pointer(&format!("/pty/{name}"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 1000) as u16)
+            };
+            if let (Some(w), Some(h)) = (dim("width"), dim("height")) {
+                self.cols.set(w);
+                self.rows.set(h);
+            }
+            return;
+        }
         let Some(proc) = to.get(2).and_then(|id| self.processes.borrow().get(id).cloned()) else {
             return;
         };
@@ -1494,8 +1611,8 @@ impl Shell {
 
     fn process_options(&self, env: BTreeMap<String, String>, cwd: PathBuf) -> ProcessOptions {
         ProcessOptions {
-            cols: self.cols,
-            rows: self.rows,
+            cols: self.cols.get(),
+            rows: self.rows.get(),
             env,
             cwd,
             pipe_stdin: false,
@@ -1639,6 +1756,7 @@ impl Shell {
                 .map(str::to_owned),
             delegations: Rc::default(),
             procs: RefCell::default(),
+            size: Cell::new(None),
         })
     }
 
@@ -1709,6 +1827,7 @@ impl Shell {
         env: &BTreeMap<String, String>,
         cwd: &std::path::Path,
         last_id: &str,
+        size: Option<(u16, u16)>,
         last: impl FnOnce(&Stage, &BTreeMap<String, String>, &mut ProcessOptions) -> String,
     ) -> Result<Vec<Rc<Process>>> {
         let n = stages.len();
@@ -1729,6 +1848,9 @@ impl Shell {
             let mut env = env.clone();
             env.extend(stage.env.iter().cloned());
             let mut options = self.process_options(env.clone(), cwd.to_owned());
+            if let Some((cols, rows)) = size {
+                (options.cols, options.rows) = (cols, rows);
+            }
             // Non-first processes read stdin from a pipe (the previous one's
             // stdout, not the PTY). Non-last processes write stdout to a
             // pipe, so programs don't see a terminal and behave as they would
@@ -1765,9 +1887,10 @@ impl Shell {
     /// Start a run's processes (see spawn_stages), the last one as process
     /// `process_id`: the one whose cells show the run, to relay (see
     /// relay_run).
-    fn spawn_run(self: &Rc<Self>, process_id: &str, run: &Rc<Run>) -> Result<Rc<Process>> {
+    async fn spawn_run(self: &Rc<Self>, process_id: &str, run: &Rc<Run>) -> Result<Rc<Process>> {
+        let size = self.startup_size(process_id, run).await;
         let control_commands = self.config.borrow().control_commands.clone();
-        let procs = self.spawn_stages(&run.stages, &run.env, &run.cwd, process_id, |stage, env, options| {
+        let procs = self.spawn_stages(&run.stages, &run.env, &run.cwd, process_id, Some(size), |stage, env, options| {
             // Whether it may address the shell (see approval.rs): checked
             // anew at each run. (Only the last one's messages are heeded.)
             let path = env.get("PATH").cloned().unwrap_or_default();
@@ -1849,7 +1972,7 @@ impl Shell {
             self.emit(protocol::reset(&addr[..]));
             // (A cell closed or killed meanwhile is unresponsive: it runs again.)
             self.emit(protocol::configure(&addr[..], json!({ "status": "running" })));
-            match self.spawn_run(&process_id, &run) {
+            match self.spawn_run(&process_id, &run).await {
                 Ok(proc) => {
                     proc.set_stdout_look(run.stdout_look.borrow().clone());
                     Ok(Some(proc))
@@ -2047,18 +2170,26 @@ impl Shell {
         // so it gets the reserved process id (shared with the decoration).
         let process_id = opts.process_id.clone().unwrap_or_else(|| self.generate_process_id());
         let run = self.new_run(stages, opts.decoration.as_ref());
-        let last = self.spawn_run(&process_id, &run)?;
         self.remember(&process_id, run.clone());
 
         // The terminal shows the process (a placeholder, until its output
         // comes: it takes input meanwhile) where `zone` says, decorated with
-        // the command.
+        // the command: before it starts, so that it starts with the size of
+        // what shows it (see startup_size).
         let addr = process_addr(&process_id);
         self.emit(self.declare(&addr, &opts, origin));
         let (message, look) = terminal_decorations(&addr, opts.decoration.as_ref());
         if let Some(message) = message {
             self.emit(message);
         }
+        let last = match self.spawn_run(&process_id, &run).await {
+            Ok(last) => last,
+            Err(err) => {
+                self.runs.borrow_mut().shift_remove(&process_id);
+                self.emit(close_message(&addr, false, None));
+                return Err(err);
+            }
+        };
         last.set_stdout_look(look.clone());
         *run.stdout_look.borrow_mut() = look;
         self.relay_run(last, run).await;
@@ -2121,7 +2252,7 @@ impl Shell {
         }
         let env = self.env.borrow().clone();
         let id = self.generate_process_id();
-        let procs = self.spawn_stages(&stages, &env, &cwd(), &id, |stage, _, options| {
+        let procs = self.spawn_stages(&stages, &env, &cwd(), &id, None, |stage, _, options| {
             options.pipe_stdout = true; // the last one's stdout comes to us: piped too
             stage.cmd.clone()
         })?;

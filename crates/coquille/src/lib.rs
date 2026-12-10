@@ -3,6 +3,7 @@
 //! control channel (see channel.rs) and small helpers (see util.rs).
 
 mod approval;
+mod blob;
 mod builtins;
 pub mod channel;
 mod config;
@@ -11,6 +12,7 @@ mod expand;
 pub mod fdio;
 mod highlight;
 mod history;
+pub mod keys;
 mod library;
 mod look;
 mod message;
@@ -19,9 +21,11 @@ mod prompt;
 pub mod protocol;
 mod requests;
 mod router;
+pub mod screen;
 mod shell;
 mod trust;
 pub mod util;
+pub mod view;
 pub mod words;
 
 pub use shell::Shell;

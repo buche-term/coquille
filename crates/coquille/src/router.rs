@@ -3,8 +3,9 @@
 //! source and the terminal its only consumer (no pipelines between stages
 //! yet). What it sends is drawn in a `ui` cell, its `$ui` view:
 //!
-//!   - `component` → `component`; `state` → `initial_state`; `patch` →
+//!   - `components` → `components`; `state` → `initial_state`; `patch` →
 //!     `state_diff` (the ui's state is buche's: `sync: "local"`);
+//!   - `policy` → `policy` (searched fields, streams, retention: buche's to apply);
 //!   - a commit of the ui with a message → a `message` to the process (a
 //!     commit's patch is UI state: the process never sees it).
 //!
@@ -131,6 +132,15 @@ fn excerpt(text: &str) -> String {
     short
 }
 
+/// Whether `v` has a `$blob` spec (an object) anywhere in it.
+fn has_blob(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.get("$blob").is_some_and(Value::is_object) || m.values().any(has_blob),
+        Value::Array(a) => a.iter().any(has_blob),
+        _ => false,
+    }
+}
+
 fn kind_of(message: &Value) -> &str {
     message.get("type").and_then(Value::as_str).unwrap_or_default()
 }
@@ -176,6 +186,16 @@ impl Router {
 
     fn upstream(&self) -> Option<Rc<Router>> {
         self.upstream.borrow().as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Tell the process something (what the old control channel carried: a daemon's events),
+    /// once it has claimed the channel. Whether it was told.
+    pub fn tell(&self, value: &Value) -> bool {
+        if self.claimant.borrow().is_none() {
+            return false;
+        }
+        self.write(value);
+        true
     }
 
     fn write(&self, value: &Value) {
@@ -243,7 +263,7 @@ impl Router {
         self.inbox.borrow_mut().clear();
     }
 
-    async fn on_line(&self, line: &[u8]) {
+    async fn on_line(self: &Rc<Self>, line: &[u8]) {
         let text = String::from_utf8_lossy(line);
         if text.trim().is_empty() {
             return;
@@ -324,26 +344,118 @@ impl Router {
         }
     }
 
-    async fn on_message(&self, message: Value) {
+    /// The process whose ui draws this stage's data: the last stage of its pipeline.
+    fn drawn_by(&self) -> String {
+        let mut last = self.shared.process_id.clone();
+        let mut down = self.downstream.borrow().clone();
+        while let Some(d) = down {
+            last = d.shared.process_id.clone();
+            down = d.downstream.borrow().clone();
+        }
+        last
+    }
+
+    /// The `$blob` specs in a message's `key` (its state, its patch), resolved (blob.rs); false
+    /// (and the process told why) if one can't be.
+    async fn blobs_resolved(self: &Rc<Self>, message: &mut Value, key: &str) -> bool {
+        if !has_blob(&message[key]) {
+            return true;
+        }
+        let drawn_by = self.drawn_by();
+        match self.control.resolve_blobs(&mut message[key], Rc::downgrade(self), &drawn_by).await {
+            Ok(()) => true,
+            Err(err) => {
+                self.error(format!("Process {}: {err:#}", self.id()));
+                false
+            }
+        }
+    }
+
+    /// A stream's process answering a want for its bytes (see blob.rs): on to buche.
+    fn blob_answer(self: &Rc<Self>, message: &Value) {
+        let req = message.get("id").map_or(String::new(), |r| r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+        let Some(blobs) = self.control.blobs() else { return };
+        let Some((reference, mimetype)) = blobs.answered(&req, self) else {
+            return self.error(format!("Process {}: a `blob` answering no want of ours ({req:?})", self.id()));
+        };
+        let mut fields = json!({ "req": req, "hash": reference });
+        if let Some(err) = message.get("error").and_then(Value::as_str) {
+            fields["error"] = json!(err);
+        } else if let (Some(offset), Some(content)) = (message.get("offset").and_then(Value::as_u64), message.get("content").and_then(Value::as_str)) {
+            fields["offset"] = json!(offset);
+            fields["content"] = json!(content);
+            fields["encoding"] = json!(message.get("encoding").and_then(Value::as_str).unwrap_or("base64"));
+            if let Some(size) = message.get("size").and_then(Value::as_u64) {
+                fields["size"] = json!(size);
+            }
+            if let Some(m) = mimetype {
+                fields["mimetype"] = json!(m);
+            }
+        } else {
+            fields["error"] = json!("the process's answer has no `offset` and `content`");
+        }
+        self.shared.emit(protocol::to_term("blob_content", protocol::SELF, fields));
+    }
+
+    async fn on_message(self: &Rc<Self>, message: Value) {
         let id = self.id().to_owned();
+        // For the shell (`to: ["$shell"]`: a prompt to update, a command to run: sel, say): as
+        // the old control channel had them, with its checks (control commands only, but for what
+        // is about the process itself: see approval.rs).
+        if crate::message::to_head(&message) == Some("$shell") {
+            let mut message = message;
+            if message.get("from").is_none() {
+                message["from"] = json!(["$proc"]);
+            }
+            return self.control.on_control(message).await;
+        }
         match kind_of(&message) {
-            "component" => {
-                let ok = message.get("name").is_some_and(Value::is_string)
-                    && message.get("code").is_some_and(Value::is_string);
+            "components" => {
+                // (Each one's code: source, a frame component's document, `{"frame": html}`, or a
+                // library's module, `{"module": "/<id>/file.js", "export"?, "style"?}`.)
+                let valid = |c: &Value| {
+                    c.is_string() || c.get("frame").is_some_and(Value::is_string) || c.get("module").is_some_and(Value::is_string)
+                };
+                let ok = message
+                    .get("components")
+                    .and_then(Value::as_object)
+                    .is_some_and(|defs| defs.values().all(valid));
                 if !ok {
-                    return self.error(format!("Process {id}: a component needs a `name` and `code` (strings)"));
+                    return self.error(format!(
+                        "Process {id}: `components` needs `components`, names to code (a string, {{\"frame\": html}} or {{\"module\": path}})"
+                    ));
                 }
                 self.emit_down(message);
+            }
+            "component" => {
+                return self.error(format!(
+                    "Process {id}: there is no \"component\" message: send {{\"type\": \"components\", \"components\": {{name: code}}}}"
+                ));
             }
             "state" => {
                 if message.get("state").is_none() {
                     return self.error(format!("Process {id}: a state message needs a `state`"));
                 }
-                self.emit_down(message);
+                let mut message = message;
+                if self.blobs_resolved(&mut message, "state").await {
+                    self.emit_down(message);
+                }
             }
             "patch" => {
                 if !message.get("patch").is_some_and(Value::is_array) {
                     return self.error(format!("Process {id}: a patch message needs a `patch` (a JSON Patch)"));
+                }
+                let mut message = message;
+                if self.blobs_resolved(&mut message, "patch").await {
+                    self.emit_down(message);
+                }
+            }
+            // Bytes of a stream it holds, which it was asked for (blob.rs).
+            "blob" => self.blob_answer(&message),
+            // What's searched and what's kept of its state: buche's (and the stages after it) to use.
+            "policy" => {
+                if !message.get("policy").is_some_and(Value::is_object) {
+                    return self.error(format!("Process {id}: a policy message needs a `policy` (an object)"));
                 }
                 self.emit_down(message);
             }
@@ -385,13 +497,38 @@ impl Router {
             return down.on_upstream(message);
         }
         match kind_of(&message) {
-            "component" => self.to_ui(json!({
-                "type": "component", "name": message["name"], "code": message["code"],
-            })),
+            "components" => {
+                let mut out = json!({ "type": "components", "components": message["components"] });
+                // (A nested scope's, from a process relaying its own: a shell, say.)
+                if let Some(scope) = message.get("scope").filter(|s| s.is_array()) {
+                    out["scope"] = scope.clone();
+                }
+                self.to_ui(out)
+            }
+            // (Its policy (what's searched, what's kept: buche applies retention), as it is.)
+            "policy" => {
+                let mut out = json!({ "type": "policy", "policy": message["policy"] });
+                if let Some(scope) = message.get("scope").filter(|s| s.is_array()) {
+                    out["scope"] = scope.clone();
+                }
+                self.to_ui(out)
+            }
             // (Its `version` and `ack` are for a front: buche keeps the ui's
             // state itself, `sync: "local"`, and counts its own.)
-            "state" => self.to_ui(json!({ "type": "initial_state", "state": message["state"] })),
-            "patch" => self.to_ui(json!({ "type": "state_diff", "patch": message["patch"] })),
+            "state" | "patch" => {
+                let mut out = if kind_of(&message) == "state" {
+                    json!({ "type": "initial_state", "state": message["state"] })
+                } else {
+                    json!({ "type": "state_diff", "patch": message["patch"] })
+                };
+                // (A process it relays, and where its cells go: a shell's, say.)
+                for key in ["scope", "anchor"] {
+                    if let Some(v) = message.get(key).filter(|v| !v.is_null()) {
+                        out[key] = v.clone();
+                    }
+                }
+                self.to_ui(out)
+            }
             // (The end of the data means nothing more to the terminal than
             // the process's own end will.)
             _ => {}
@@ -423,7 +560,7 @@ impl Router {
             return inbox.push(message);
         };
         let kind = kind_of(&message);
-        if c.passthrough && kind == "component" {
+        if c.passthrough && kind == "components" {
             drop(claimant);
             return self.emit_down(message);
         }
@@ -501,6 +638,10 @@ impl Router {
                     let mut out = json!({ "type": "message", "data": data, "from": ["$term"] });
                     if let Some(seq) = msg.get("seq") {
                         out["seq"] = seq.clone();
+                    }
+                    // (From one of its nested scopes: which.)
+                    if let Some(scope) = msg.get("scope").filter(|s| s.as_array().is_some_and(|a| !a.is_empty())) {
+                        out["scope"] = scope.clone();
                     }
                     self.on_downstream(out);
                 }
@@ -628,8 +769,12 @@ pub fn library_message(message: &Value) -> anyhow::Result<Value> {
         out.insert(path.clone(), Value::Object(entry));
     }
     let mut declaration = json!({ "type": "library", "files": out });
-    if let Some(id) = message.get("id") {
-        declaration["id"] = id.clone();
+    // (Its id; where it's for, from a relaying process: a shell in the shell; what bare
+    // specifiers in it mean.)
+    for key in ["id", "scope", "import_map"] {
+        if let Some(v) = message.get(key) {
+            declaration[key] = v.clone();
+        }
     }
     Ok(declaration)
 }

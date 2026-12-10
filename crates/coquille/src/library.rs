@@ -165,6 +165,8 @@ pub async fn verify_library(message: &Value, salt: &str) -> anyhow::Result<(Stri
 #[derive(Default)]
 pub struct LibraryFiles {
     by_hash: RefCell<HashMap<String, HashSet<PathBuf>>>,
+    /// The blobs our processes' states refer to, which this shell serves too (see blob.rs).
+    pub blobs: crate::blob::Blobs,
 }
 
 impl LibraryFiles {

@@ -57,3 +57,4 @@ sha2 = "0.10"
 shlex = "1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "io-util", "io-std", "net", "process", "fs"] }
 uuid = { version = "1", features = ["v4"] }
+alacritty_terminal = "0.26.0"
