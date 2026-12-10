@@ -9,23 +9,22 @@
 //! the selection — or, with --submit, submits the resulting command line.
 //! It addresses the shell (["$shell"]), so it must be one of coquille's
 //! control-commands. It says so on its channel (fd $BUCHE_FD, 3: coquille's
-//! router passes what is for the shell on), after its ack.
+//! router passes what is for the shell on), after its ack. The command it
+//! runs gets no channel (it draws on the terminal, /dev/tty): neither our
+//! fd 3 nor $BUCHE_FD/$BUCHE_CHANNEL.
 //!
 //! Outside of buche (no channel), it prints what it would insert.
 //!
 //! Positions (--start, --end, and the selection in $CQ_CURRENT_COMMAND) are
 //! in UTF-16 code units, as buche counts them.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::fd::RawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use coquille::channel::write_line;
-use coquille::util::{address_of, expand_user, qualify, unqualify, utf16_len, utf16_to_byte};
+use coquille::channel::{claim, write_line};
+use coquille::util::{expand_user, utf16_len, utf16_to_byte};
 use coquille::words::{quote, units, unquote};
 use serde_json::{Value, json};
 
@@ -160,81 +159,17 @@ fn split_lines(text: &str) -> Vec<String> {
     lines
 }
 
-/// Our channel to the shell (fd $BUCHE_FD), its ack written; None outside of buche.
+/// Our channel to the shell (fd $BUCHE_FD), its ack written; None outside of buche. (No
+/// feedback, nothing read: what we have to say goes up, that's all.) It is kept from the command
+/// we run (close-on-exec): that one gets no channel.
 fn channel() -> Option<RawFd> {
-    let fd: RawFd = std::env::var("BUCHE_FD").ok()?.parse().ok()?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return None;
-    }
-    // (No feedback, nothing read: what we have to say goes up, that's all.)
-    let ack = json!({ "protocol": 1, "pid": std::process::id(), "feedback_down": false });
-    write_line(fd, &ack.to_string());
+    let fd = claim(json!({ "feedback_down": false }))?;
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     Some(fd)
 }
 
 fn send(fd: RawFd, message: &Value) {
     write_line(fd, &message.to_string());
-}
-
-/// The relay between the command's own control socket and our channel to
-/// the terminal. The command shares our channel, so, like the coquille in
-/// front of us, we qualify its relative addresses on the way out (["$proc",
-/// ...] -> ["$proc", "sel", <pid>, ...]) and match-and-strip them on the way
-/// back, so replies reach it and our own unqualified traffic stays ours.
-struct Relay {
-    control_fd: RawFd,
-    prefix: Vec<String>,
-    lock: Mutex<()>,
-}
-
-impl Relay {
-    /// Its messages, to the terminal. It speaks on our channel, so as us:
-    /// the shell takes what we send it from a control command. Its messages
-    /// for the shell are dropped, lest it get that privilege; and only what
-    /// was checked goes.
-    fn to_terminal(&self, child: UnixStream) {
-        for line in BufReader::new(child).split(b'\n') {
-            let Ok(line) = line else { return };
-            let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&line) else {
-                continue;
-            };
-            let to_shell = obj.get("to").and_then(|t| t.get(0)).and_then(Value::as_str) == Some("$shell");
-            if to_shell {
-                continue;
-            }
-            if let Some(from) = address_of(obj.get("from")).and_then(|from| qualify(&from, &self.prefix)) {
-                obj.insert("from".into(), json!(from));
-            }
-            let _guard = self.lock.lock();
-            write_line(self.control_fd, &Value::Object(obj).to_string());
-        }
-    }
-
-    /// The terminal's messages, to it: those addressed under its prefix
-    /// re-addressed relative to it, the others as they are.
-    fn to_child(&self, mut child: UnixStream) {
-        let fd = unsafe { libc::fcntl(self.control_fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if fd < 0 {
-            return;
-        }
-        let terminal = unsafe { std::fs::File::from_raw_fd(fd) };
-        for line in BufReader::new(terminal).split(b'\n') {
-            let Ok(line) = line else { return };
-            let mut out = line.clone();
-            if let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&line)
-                && let Some(to) = address_of(obj.get("to")).and_then(|to| unqualify(&to, &self.prefix))
-            {
-                obj.insert("to".into(), json!(to));
-                out = Value::Object(obj).to_string().into_bytes();
-            }
-            out.push(b'\n');
-            let _guard = self.lock.lock();
-            if child.write_all(&out).is_err() {
-                return;
-            }
-        }
-    }
 }
 
 /// What the command did: its exit status (128 + the signal, if one ended
@@ -246,41 +181,19 @@ struct Outcome {
 }
 
 /// Run the command, its stdout and stderr captured (its stdin and terminal
-/// are ours: a picker draws on /dev/tty). Under buche, it gets a control
-/// channel of its own, relayed onto ours (see Relay).
-fn run_command(command: &[String], control: Option<RawFd>) -> Result<Outcome, String> {
-    let mut cmd = Command::new(&command[0]);
-    cmd.args(&command[1..]).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut channel = None;
-    if let Some(control_fd) = control {
-        let (parent, child) = UnixStream::pair().map_err(|e| e.to_string())?;
-        let child_fd = child.as_raw_fd();
-        // The command finds the socket at this number, through
-        // $BUCHE_CONTROL_FD, as buche itself hands out its channel.
-        cmd.env("BUCHE_CONTROL_FD", child_fd.to_string());
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fcntl(child_fd, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        channel = Some((control_fd, parent, child));
-    }
-    let child = cmd.spawn().map_err(|e| format!("{}: {e}", command[0]))?;
-    if let Some((control_fd, parent, child_end)) = channel {
-        drop(child_end);
-        let relay = Arc::new(Relay {
-            control_fd,
-            prefix: vec!["$proc".into(), "sel".into(), child.id().to_string()],
-            lock: Mutex::new(()),
-        });
-        let (reader, writer) = (parent.try_clone().map_err(|e| e.to_string())?, parent);
-        let r = relay.clone();
-        std::thread::spawn(move || r.to_terminal(reader));
-        std::thread::spawn(move || relay.to_child(writer));
-    }
+/// are ours: a picker draws on /dev/tty). It gets no channel: we hold ours
+/// (fd 3, close-on-exec, see `channel`), and a claim of its own on it, while
+/// we live, would be refused (a violation) — nor does it see the variables
+/// that name one.
+fn run_command(command: &[String]) -> Result<Outcome, String> {
+    let child = Command::new(&command[0])
+        .args(&command[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("BUCHE_FD")
+        .env_remove("BUCHE_CHANNEL")
+        .spawn()
+        .map_err(|e| format!("{}: {e}", command[0]))?;
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     let code = output
         .status
@@ -355,8 +268,8 @@ fn run(cli: Cli) -> Result<i32, String> {
     let selection: String = chars[start..end].iter().collect();
     let command = substitute(&cli.command, &selection, None);
     let control = channel();
-    // (The picker gets no channel of its own: it draws on the terminal.)
-    let outcome = run_command(&command, None)?;
+    // (The picker gets no channel: it draws on the terminal.)
+    let outcome = run_command(&command)?;
     eprint!("{}", outcome.stderr);
 
     // Each line of output is shell-quoted; lines are joined with a space.

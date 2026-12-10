@@ -1,10 +1,8 @@
-//! The new protocol's channel (fd 3), as the router at the other end of it
-//! (see ~/bu/buche: new-protocol.md). First version: a process is its own
-//! source and the terminal its only consumer (no pipelines between stages
-//! yet). What it sends is drawn in a `ui` cell, its `$ui` view:
+//! A process's channel (fd 3), as the router at the other end of it (see buche's
+//! docs/protocol.md and docs/new-protocol.md). A process is its own source; in a pipeline, a
+//! stage's data goes to the next one, and the last one's is drawn in a `ui` cell, its `$ui` view:
 //!
-//!   - `components` → `components`; `state` → `initial_state`; `patch` →
-//!     `state_diff` (the ui's state is buche's: `sync: "local"`);
+//!   - `components`, `state` and `patch` as they are (the ui's state is buche's: `sync: "local"`);
 //!   - `policy` → `policy` (searched fields, streams, retention: buche's to apply);
 //!   - a commit of the ui with a message → a `message` to the process (a
 //!     commit's patch is UI state: the process never sees it).
@@ -28,7 +26,7 @@ use crate::protocol;
 use crate::util::merged;
 
 /// The protocol version this router speaks.
-pub const PROTOCOL: i64 = 1;
+pub use crate::channel::PROTOCOL;
 
 /// The fd the channel is on, in the process.
 pub const CHANNEL_FD: i32 = 3;
@@ -188,14 +186,14 @@ impl Router {
         self.upstream.borrow().as_ref().and_then(Weak::upgrade)
     }
 
-    /// Tell the process something (what the old control channel carried: a daemon's events),
-    /// once it has claimed the channel. Whether it was told.
+    /// Tell the process something (a daemon's events, say), once it has claimed the channel.
+    /// Whether it was told.
     pub fn tell(&self, value: &Value) -> bool {
-        if self.claimant.borrow().is_none() {
-            return false;
+        let claimed = self.claimant.borrow().is_some();
+        if claimed {
+            self.write(value);
         }
-        self.write(value);
-        true
+        claimed
     }
 
     fn write(&self, value: &Value) {
@@ -375,9 +373,23 @@ impl Router {
     fn blob_answer(self: &Rc<Self>, message: &Value) {
         let req = message.get("id").map_or(String::new(), |r| r.as_str().map_or_else(|| r.to_string(), str::to_owned));
         let Some(blobs) = self.control.blobs() else { return };
-        let Some((reference, mimetype)) = blobs.answered(&req, self) else {
+        let Some((reference, mimetype, asker)) = blobs.answered(&req, self) else {
             return self.error(format!("Process {}: a `blob` answering no want of ours ({req:?})", self.id()));
         };
+        // (For a stage after it: its answer, under its reference and the id that stage gave.)
+        if let Some(asker) = asker {
+            let Some(to) = asker.router.upgrade() else { return };
+            let mut out = message.clone();
+            let fields = out.as_object_mut().unwrap();
+            fields.remove("from");
+            fields.insert("blob".into(), json!(reference));
+            fields.insert("id".into(), asker.id);
+            if let Some(m) = mimetype {
+                fields.entry("mimetype").or_insert(json!(m));
+            }
+            to.tell(&out);
+            return;
+        }
         let mut fields = json!({ "req": req, "hash": reference });
         if let Some(err) = message.get("error").and_then(Value::as_str) {
             fields["error"] = json!(err);
@@ -397,17 +409,46 @@ impl Router {
         self.shared.emit(protocol::to_term("blob_content", protocol::SELF, fields));
     }
 
+    /// A stage asking for bytes of a blob in its upstream's state (blob.rs): served if the
+    /// pipeline's ui may have them (they are in the state of one of its stages).
+    async fn on_want(self: &Rc<Self>, message: &Value) {
+        use crate::blob::{Asker, Blobs, Fetched, MAX_RANGE};
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let reference = message.get("blob").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let range = message.get("range").and_then(Value::as_array);
+        let start = range.and_then(|r| r.first()).and_then(Value::as_u64).unwrap_or(0);
+        let end = range.and_then(|r| r.get(1)).and_then(Value::as_u64).unwrap_or(start + MAX_RANGE).min(start + MAX_RANGE);
+        let answer = |fields: serde_json::Map<String, Value>| {
+            let mut out = json!({ "type": "blob", "blob": reference, "id": id });
+            out.as_object_mut().unwrap().extend(fields);
+            self.write(&out);
+        };
+        let failed = |err: String| {
+            let mut f = serde_json::Map::new();
+            f.insert("error".into(), json!(err));
+            answer(f)
+        };
+        let Some(blobs) = self.control.blobs() else { return failed("blobs are not supported here".into()) };
+        let scope = format!("{}:ui", self.drawn_by()); // (as process.rs scopes them)
+        match blobs.fetch(&reference, start, end, &scope).await {
+            Ok(Fetched::Data { offset, data, size, mimetype }) => answer(Blobs::answer_fields(offset, &data, Some(size), mimetype.as_deref())),
+            Ok(Fetched::Stream { router, name }) => {
+                let req = blobs.waiting_for(&reference, Asker { router: Rc::downgrade(self), id: id.clone() });
+                if !router.tell(&json!({ "type": "want", "blob": name, "range": [start, end], "id": req })) {
+                    blobs.answered(&req, &router);
+                    failed("its process isn't listening on its channel".into());
+                }
+            }
+            Err(err) => failed(err.to_string()),
+        }
+    }
+
     async fn on_message(self: &Rc<Self>, message: Value) {
         let id = self.id().to_owned();
-        // For the shell (`to: ["$shell"]`: a prompt to update, a command to run: sel, say): as
-        // the old control channel had them, with its checks (control commands only, but for what
-        // is about the process itself: see approval.rs).
+        // For the shell (`to: ["$shell"]`: a prompt to update, a command to run: sel, say), from
+        // control commands only (see approval.rs).
         if crate::message::to_head(&message) == Some("$shell") {
-            let mut message = message;
-            if message.get("from").is_none() {
-                message["from"] = json!(["$proc"]);
-            }
-            return self.control.on_control(message).await;
+            return self.control.to_shell(message).await;
         }
         match kind_of(&message) {
             "components" => {
@@ -452,6 +493,8 @@ impl Router {
             }
             // Bytes of a stream it holds, which it was asked for (blob.rs).
             "blob" => self.blob_answer(&message),
+            // Bytes of a blob in its upstream's state, which it asks for (blob.rs).
+            "want" => self.on_want(&message).await,
             // What's searched and what's kept of its state: buche's (and the stages after it) to use.
             "policy" => {
                 if !message.get("policy").is_some_and(Value::is_object) {
@@ -516,11 +559,8 @@ impl Router {
             // (Its `version` and `ack` are for a front: buche keeps the ui's
             // state itself, `sync: "local"`, and counts its own.)
             "state" | "patch" => {
-                let mut out = if kind_of(&message) == "state" {
-                    json!({ "type": "initial_state", "state": message["state"] })
-                } else {
-                    json!({ "type": "state_diff", "patch": message["patch"] })
-                };
+                let key = kind_of(&message);
+                let mut out = json!({ "type": key, key: message[key] });
                 // (A process it relays, and where its cells go: a shell's, say.)
                 for key in ["scope", "anchor"] {
                     if let Some(v) = message.get(key).filter(|v| !v.is_null()) {
@@ -744,9 +784,9 @@ fn remove(doc: &mut Value, path: &str) -> Result<Value, String> {
     removed.ok_or_else(|| format!("{path}: not found"))
 }
 
-/// A `library` of the new protocol (files are blob references: `{"$blob":
-/// {"file", "proof"} | {"content", "encoding"}, "mimetype"}`) in the shape
-/// fd 5's declarations have (which is also accepted as is).
+/// A process's `library` (its files: `{"$blob": {"file", "proof"} | {"content", "encoding"},
+/// "mimetype"}`, or the same flat, without `$blob`), its files made flat, as the shell declares
+/// them (see Control::declare_library).
 pub fn library_message(message: &Value) -> anyhow::Result<Value> {
     let files = message
         .get("files")

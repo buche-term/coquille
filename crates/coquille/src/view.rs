@@ -1,9 +1,9 @@
 //! What buche is shown of the shell: a state, kept here, sent whole once, then as patches.
 //!
-//! The shell itself still speaks in terms of cells (`configure`, `send`, `close` addressed to
-//! the terminal: see protocol.rs). The view turns that into one document, its cells, which
-//! buche puts in its window's carreau workspace (one for all the processes it shows, so that
-//! the user drags cells anywhere), as old buche did:
+//! The shell itself speaks in terms of cells (`configure`, `send`, `close`: its own messages,
+//! see protocol.rs). The view turns that into one document, its cells, which buche puts in its
+//! window's carreau workspace (one for all the processes it shows, so that the user drags cells
+//! anywhere):
 //!
 //!   {"cells": {"prompt": {"$component": "buche:prompt", "$tab", "$place": {"prompt": true},
 //!                         context, color, label, icon, bindings, text, selection, v,
@@ -17,9 +17,8 @@
 //!                         "$id", status, fill?, term}}}
 //!
 //! A command that draws (a `ui`) and prints too has its terminal in a tab of its own beside it,
-//! `<id>.out` (made when both have something to show; what it drew stays in front), as old
-//! buche's `$stdout` and `$frame`. Closing that tab only hides the output; closing the command's
-//! own stops it, and both tabs go.
+//! `<id>.out` (made when both have something to show; what it drew stays in front). Closing that
+//! tab only hides the output; closing the command's own stops it, and both tabs go.
 //!
 //! The prompt is a tab holding a prompt column (a stream of cells, the prompt below them); a
 //! command's cell goes into that stream (its `zone`, `@zone cmd`: `inline`, the default), or
@@ -44,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::keys::{key_bytes, paste_bytes};
+use crate::keys::{key_bytes, mouse_bytes, paste_bytes};
 use crate::screen::Screen;
 
 /// A new terminal's size, until buche says what fits.
@@ -70,6 +69,9 @@ pub struct View {
     size: (u16, u16),
     /// Processes whose cells the user closed: what they still say is dropped.
     closed: HashSet<String>,
+    /// Processes declared `ephemeral` (a view of the shell's: the requests): their cells go when
+    /// they end, instead of staying, ended.
+    ephemeral: HashSet<String>,
     /// Processes whose cells the user closed, asked to end (SIGTERM): their cells go once they
     /// have; until then they say `$closing: true`, which the process may set back to false (it
     /// refuses: the close is off, and the cell's `$refused` counts one more). See `incoming`.
@@ -194,6 +196,7 @@ impl View {
             foreground: Vec::new(),
             size: (COLS, ROWS),
             closed: HashSet::new(),
+            ephemeral: HashSet::new(),
             closing: HashSet::new(),
             relayed_prompts: HashSet::new(),
             relayed: HashSet::new(),
@@ -389,6 +392,20 @@ impl View {
         e
     }
 
+    /// The earliest a terminal's synchronized update is to be given up (screen.rs).
+    pub fn sync_deadline(&self) -> Option<std::time::Instant> {
+        self.screens.values().filter_map(Screen::sync_deadline).min()
+    }
+
+    /// The synchronized updates past their time, given up: their terminals to draw.
+    pub fn expire_syncs(&mut self) {
+        for (id, screen) in &mut self.screens {
+            if screen.expire_sync() {
+                self.dirty.insert(id.clone());
+            }
+        }
+    }
+
     /// Whether something waits to be sent; and whether it's only terminal output (which can
     /// wait a little: frames are paced).
     pub fn pending(&self) -> (bool, bool) {
@@ -472,6 +489,18 @@ impl View {
             }
             // A library file's content, asked for by buche (`want`: main.rs).
             // A blob's bytes, asked for by buche (`want` with a `req`: blob.rs).
+            // (For the shell relaying us, `req` "up:<id>" (main.rs): answered as a process answers
+            // for its stream (blob.rs).)
+            ("blob_content", _, _) if is_self && msg["req"].as_str().is_some_and(|r| r.starts_with("up:")) => {
+                let id = msg["req"].as_str().unwrap_or_default()["up:".len()..].to_owned();
+                let mut out = json!({ "type": "blob", "blob": msg["hash"], "id": id });
+                for key in ["offset", "content", "encoding", "size", "error"] {
+                    if let Some(v) = msg.get(key) {
+                        out[key] = v.clone();
+                    }
+                }
+                self.out.push(out);
+            }
             ("blob_content", _, _) if is_self => {
                 let mut out = json!({ "type": "blob" });
                 for key in ["req", "hash", "offset", "content", "encoding", "size", "mimetype", "error"] {
@@ -490,10 +519,6 @@ impl View {
                 }
                 self.out.push(out);
             }
-            ("configure", Some(id), Some("$frame")) => {
-                let e = self.entry(id);
-                self.set(&format!("{e}/unsupported"), json!(view));
-            }
             ("send", Some(id), Some("$stdout")) if msg["message"]["type"] == "text" => {
                 let text = msg["message"]["text"].as_str().unwrap_or_default();
                 self.screen(id);
@@ -509,18 +534,15 @@ impl View {
                 }
                 self.dirty.insert(id.to_owned());
             }
-            // The shell closes (Ctrl+D): its prompt goes, with its column (the cells in it); what
-            // it put elsewhere stays.
+            // The shell closes (Ctrl+D): it goes once what it runs has ended. Meanwhile its column
+            // is cleared as Ctrl+L does (what's done goes; what runs stays, to be seen ending), and
+            // its prompt stays, closed (greyed, nothing to type in); what it put elsewhere stays.
+            // (When it's gone, so is all of it: its window closes.)
             ("close", _, _) if is_self => {
-                let cells = self.state["cells"].as_object().cloned().unwrap_or_default();
-                for id in cells.keys() {
-                    if id != PROMPT_CELL && self.inline(id) {
-                        self.screens.remove(id);
-                        self.dirty.remove(id);
-                        self.remove(&format!("/cells/{id}"));
-                    }
+                self.clear();
+                if self.state.pointer(PROMPT).is_some() {
+                    self.set(&format!("{PROMPT}/closed"), json!(true));
                 }
-                self.remove(PROMPT);
             }
             ("close", Some(id), None) => self.ended(id, &msg["outcome"]),
             ("reset", Some(id), _) => {
@@ -545,7 +567,7 @@ impl View {
                     }),
                 );
             }
-            ("buche_action", _, _) if msg["action"]["id"] == "clearPrompt" => self.clear(),
+            ("clear_prompt", _, _) if is_self => self.clear_asked(),
             _ => {}
         }
     }
@@ -598,11 +620,11 @@ impl View {
         // A process's view of cells (a shell), or that of one it relays: to buche, as a process of
         // its own, its cells going by default where this one's cell is.
         // (Its own view only: cells under a scope of its own are extra views, not a shell's.)
-        let cells = kind == "initial_state"
+        let cells = kind == "state"
             && m.get("scope").is_none()
             && m["state"]["cells"].is_object()
             && m["state"].get("$component").is_none();
-        if m.get("scope").is_some_and(Value::is_array) || cells || (matches!(kind, "state_diff" | "policy") && self.relayed.contains(id)) {
+        if m.get("scope").is_some_and(Value::is_array) || cells || (matches!(kind, "patch" | "policy") && self.relayed.contains(id)) {
             if cells {
                 self.relayed.insert(id.to_owned());
                 self.quiet(id);
@@ -610,8 +632,8 @@ impl View {
             // (Whether its own view has a prompt (a shell's), as it changes: see `ended`.)
             if m.get("scope").is_none() && self.relayed.contains(id) {
                 let has = match kind {
-                    "initial_state" => Some(m["state"]["cells"].get("prompt").is_some()),
-                    "state_diff" => m["patch"].as_array().into_iter().flatten().fold(None, |acc, op| match op["path"].as_str() {
+                    "state" => Some(m["state"]["cells"].get("prompt").is_some()),
+                    "patch" => m["patch"].as_array().into_iter().flatten().fold(None, |acc, op| match op["path"].as_str() {
                         Some("/cells/prompt") => Some(op["op"] != "remove"),
                         Some("/cells") | Some("") => Some(op["value"].pointer("/cells/prompt").or(op["value"].get("prompt")).is_some()),
                         _ => acc,
@@ -627,8 +649,8 @@ impl View {
             let mut scope = vec![json!(Self::ui_scope(id))];
             scope.extend(m["scope"].as_array().cloned().unwrap_or_default());
             let mut out = match kind {
-                "initial_state" => json!({ "type": "state", "state": m["state"] }),
-                "state_diff" => json!({ "type": "patch", "patch": m["patch"] }),
+                "state" => json!({ "type": "state", "state": m["state"] }),
+                "patch" => json!({ "type": "patch", "patch": m["patch"] }),
                 "components" => json!({ "type": "components", "components": m["components"] }),
                 "policy" => json!({ "type": "policy", "policy": m["policy"] }),
                 _ => return,
@@ -637,10 +659,10 @@ impl View {
             // (Its default anchor: the cell of the command relaying it, in its relayer's cells.)
             match m.get("anchor") {
                 Some(a) => out["anchor"] = a.clone(),
-                None if m.get("scope").is_none() && kind == "initial_state" => out["anchor"] = json!(id),
+                None if m.get("scope").is_none() && kind == "state" => out["anchor"] = json!(id),
                 // (A view of its own besides what it draws (a process that isn't a shell: its extra
                 // tabs, say): by its command's cell too, up from its scope: "../<id>".)
-                None if kind == "initial_state" && !self.relayed.contains(id) => {
+                None if kind == "state" && !self.relayed.contains(id) => {
                     let up = m["scope"].as_array().map_or(0, Vec::len);
                     out["anchor"] = json!(format!("{}{id}", "../".repeat(up)));
                 }
@@ -651,7 +673,7 @@ impl View {
             return;
         }
         match kind {
-            "initial_state" => {
+            "state" => {
                 self.ui(id, Some(&m["state"]));
                 self.ui_tab(id);
                 // (Closing still: its new state says so too.)
@@ -659,7 +681,7 @@ impl View {
                     self.set(&format!("/cells/{id}/ui/$closing"), json!(true));
                 }
             }
-            "state_diff" => {
+            "patch" => {
                 // (Its cell closing, it says `$closing` is false: it refuses (unsaved work, say), and
                 // the close is off.)
                 let refuses = m["patch"].as_array().into_iter().flatten().any(|op| {
@@ -769,6 +791,9 @@ impl View {
     fn declare(&mut self, id: &str, msg: &Value) {
         // (Its zone, the first time: in the stream, or a cell of its own.)
         let zone = msg["zone"].as_str().filter(|z| !z.is_empty()).unwrap_or("inline");
+        if msg["ephemeral"] == true {
+            self.ephemeral.insert(id.to_owned());
+        }
         let e = self.cell(id, zone, msg);
         for key in ["label", "icon", "color", "submission", "background"] {
             if let Some(v) = msg.get(key).filter(|v| !v.is_null()) {
@@ -869,8 +894,8 @@ impl View {
                 "type": "patch", "scope": [Self::ui_scope(id)], "patch": [{ "op": "remove", "path": "/cells/prompt" }],
             }));
         }
-        // (Its cell was closing: it ended, as asked; the cell goes.)
-        if self.closing.contains(id) {
+        // (Its cell was closing: it ended, as asked; the cell goes. An ephemeral one goes too.)
+        if self.closing.contains(id) || self.ephemeral.remove(id) {
             self.close_cell(id);
             return;
         }
@@ -901,6 +926,17 @@ impl View {
     }
 
     /// `clear`: the cells of what has ended, in the prompt's stream, go.
+    /// The user asked for a clear (Ctrl+L, `clear`): ours, and the prompt's tab says so
+    /// (`$tab.clear`, counting them), for buche to clear what's merged with it (other shells'
+    /// prompts' cells, in the same column: carreau's view.ts).
+    fn clear_asked(&mut self) {
+        self.clear();
+        if self.state.pointer(&format!("{PROMPT}/$tab")).is_some() {
+            let n = self.state.pointer(&format!("{PROMPT}/$tab/clear")).and_then(Value::as_u64).unwrap_or(0);
+            self.set(&format!("{PROMPT}/$tab/clear"), json!(n + 1));
+        }
+    }
+
     fn clear(&mut self) {
         let cells = self.state["cells"].as_object().cloned().unwrap_or_default();
         for (id, c) in cells {
@@ -1018,7 +1054,7 @@ impl View {
             }
         }
         if m["prompt"] == "clear" {
-            self.clear();
+            self.clear_asked();
         }
         // Kill a cell's process (keeping the cell), or run it again.
         for id in m["cells"].as_array().into_iter().flatten().filter_map(Value::as_str).map(owner) {
@@ -1111,6 +1147,7 @@ impl View {
         let text = match m["pty"].as_str() {
             Some("key") => key_bytes(m, screen.app_cursor()),
             Some("paste") => paste_bytes(m["text"].as_str().unwrap_or_default(), screen.bracketed_paste()),
+            Some("mouse") => mouse_bytes(m, screen.mouse_mode()),
             Some("resize") => {
                 let dim = |k: &str| m[k].as_u64().map(|n| n.clamp(1, 1000) as u16);
                 let (Some(cols), Some(rows)) = (dim("cols"), dim("rows")) else {
@@ -1257,6 +1294,18 @@ mod tests {
     }
 
     #[test]
+    fn an_ephemeral_cell_goes_when_it_ends() {
+        let mut v = View::new();
+        v.outgoing(&shell("configure", json!(["$proc", "cq", "7"]), json!({ "label": "requests", "ephemeral": true })));
+        v.outgoing(&shell("configure", json!(["$proc", "cq", "8"]), json!({ "label": "other" })));
+        assert!(v.state()["cells"].get("7").is_some());
+        v.outgoing(&shell("close", json!(["$proc", "cq", "7"]), json!({ "outcome": { "type": "success" } })));
+        v.outgoing(&shell("close", json!(["$proc", "cq", "8"]), json!({ "outcome": { "type": "success" } })));
+        assert!(v.state()["cells"].get("7").is_none());
+        assert!(v.state()["cells"].get("8").is_some());
+    }
+
+    #[test]
     fn a_terminals_first_measure_is_told_even_if_it_changes_nothing() {
         // (Its process waits for it to start: see Shell::startup_size.)
         let mut v = View::new();
@@ -1287,12 +1336,12 @@ mod tests {
         v.outgoing(&shell(
             "send",
             ui.clone(),
-            json!({ "message": { "type": "initial_state", "state": { "$component": "c", "n": 0 } } }),
+            json!({ "message": { "type": "state", "state": { "$component": "c", "n": 0 } } }),
         ));
         v.outgoing(&shell(
             "send",
             ui,
-            json!({ "message": { "type": "state_diff", "patch": [{ "op": "replace", "path": "/n", "value": 1 }] } }),
+            json!({ "message": { "type": "patch", "patch": [{ "op": "replace", "path": "/n", "value": 1 }] } }),
         ));
         let out = v.flush();
         assert_eq!(
@@ -1317,7 +1366,7 @@ mod tests {
             v.outgoing(&shell(
                 "send",
                 ui(id),
-                json!({ "message": { "type": "initial_state", "state": { "$component": "c" } } }),
+                json!({ "message": { "type": "state", "state": { "$component": "c" } } }),
             ));
         };
         let print = |v: &mut View, id: &str, text: &str| {
@@ -1377,7 +1426,7 @@ mod tests {
         v.outgoing(&shell("close", json!(["$proc", "cq", "3"]), json!({ "outcome": { "type": "success" } })));
         assert!(v.state()["cells"].get("3").is_none() && v.state()["cells"].get("3.out").is_none());
         // `clear`: an ended command's two tabs go together.
-        v.outgoing(&shell("buche_action", json!(["$proc", "cq"]), json!({ "action": { "id": "clearPrompt" } })));
+        v.outgoing(&crate::protocol::clear_prompt());
         assert!(v.state()["cells"].get("1").is_none() && v.state()["cells"].get("1.out").is_none());
     }
 
@@ -1389,13 +1438,13 @@ mod tests {
         v.outgoing(&shell(
             "send",
             ui.clone(),
-            json!({ "message": { "type": "initial_state", "scope": ["extra"], "state": { "cells": { "log": {} } } } }),
+            json!({ "message": { "type": "state", "scope": ["extra"], "state": { "cells": { "log": {} } } } }),
         ));
-        v.outgoing(&shell("send", ui.clone(), json!({ "message": { "type": "initial_state", "state": { "$component": "c", "n": 0 } } })));
+        v.outgoing(&shell("send", ui.clone(), json!({ "message": { "type": "state", "state": { "$component": "c", "n": 0 } } })));
         v.outgoing(&shell(
             "send",
             ui,
-            json!({ "message": { "type": "state_diff", "patch": [{ "op": "replace", "path": "/n", "value": 1 }] } }),
+            json!({ "message": { "type": "patch", "patch": [{ "op": "replace", "path": "/n", "value": 1 }] } }),
         ));
         let out = v.flush();
         // (Relayed under its scope, by its command's cell, up from it.)
@@ -1421,9 +1470,9 @@ mod tests {
         let mut v = View::new();
         let ui = json!(["$proc", "cq", "4", "$ui"]);
         v.outgoing(&shell("configure", json!(["$proc", "cq", "4"]), json!({ "label": "bed", "zone": "right", "submission": {} })));
-        v.outgoing(&shell("send", ui.clone(), json!({ "message": { "type": "initial_state", "state": { "$tab": { "label": "notes.py" } } } })));
+        v.outgoing(&shell("send", ui.clone(), json!({ "message": { "type": "state", "state": { "$tab": { "label": "notes.py" } } } })));
         assert_eq!(v.state()["cells"]["4"]["$tab"]["label"], "notes.py");
-        v.outgoing(&shell("send", ui, json!({ "message": { "type": "state_diff", "patch": [{ "op": "replace", "path": "/$tab/label", "value": "notes.py*" }] } })));
+        v.outgoing(&shell("send", ui, json!({ "message": { "type": "patch", "patch": [{ "op": "replace", "path": "/$tab/label", "value": "notes.py*" }] } })));
         assert_eq!(v.state()["cells"]["4"]["$tab"]["label"], "notes.py*");
     }
 
@@ -1432,7 +1481,7 @@ mod tests {
         let mut v = View::new();
         let ui = json!(["$proc", "cq", "3", "$ui"]);
         v.outgoing(&shell("configure", json!(["$proc", "cq", "3"]), json!({ "label": "cq", "submission": {} })));
-        v.outgoing(&shell("send", ui, json!({ "message": { "type": "initial_state", "state": { "cells": { "prompt": { "$component": "buche:prompt" } } } } })));
+        v.outgoing(&shell("send", ui, json!({ "message": { "type": "state", "state": { "cells": { "prompt": { "$component": "buche:prompt" } } } } })));
         v.flush();
         v.outgoing(&shell("close", json!(["$proc", "cq", "3"]), json!({ "outcome": { "type": "error", "signal": 9 } })));
         let out = v.flush();
@@ -1459,12 +1508,12 @@ mod tests {
         let mut v = View::new();
         let ui = json!(["$proc", "cq", "5", "$ui"]);
         v.outgoing(&shell("configure", json!(["$proc", "cq", "5"]), json!({ "label": "bed", "submission": {} })));
-        v.outgoing(&shell("send", ui.clone(), json!({ "message": { "type": "initial_state", "state": { "text": "x" } } })));
+        v.outgoing(&shell("send", ui.clone(), json!({ "message": { "type": "state", "state": { "text": "x" } } })));
         v.incoming(&[], &json!({ "carreau": "close", "cells": ["5"] }));
         assert_eq!(v.take_requests(), vec![json!({ "type": "signal", "to": ["$proc", "cq", "5"] })]);
         assert_eq!(v.state()["cells"]["5"]["$closing"], true);
         // It refuses (unsaved work): the close is off, and it stays when it ends later.
-        let refuse = json!({ "message": { "type": "state_diff", "patch": [{ "op": "add", "path": "/$closing", "value": false }] } });
+        let refuse = json!({ "message": { "type": "patch", "patch": [{ "op": "add", "path": "/$closing", "value": false }] } });
         v.outgoing(&shell("send", ui.clone(), refuse));
         assert_eq!(v.state()["cells"]["5"]["$closing"], false);
         assert_eq!(v.state()["cells"]["5"]["$refused"], 1);
@@ -1491,7 +1540,7 @@ mod tests {
         let ui = json!(["$proc", "cq", "4", "$ui"]);
         let policy = json!({ "/entries": { "stream": true, "retention": { "last": 3 } } });
         v.outgoing(&shell("send", ui.clone(), json!({ "message": { "type": "policy", "policy": policy } })));
-        v.outgoing(&shell("send", ui, json!({ "message": { "type": "initial_state", "state": { "entries": [] } } })));
+        v.outgoing(&shell("send", ui, json!({ "message": { "type": "state", "state": { "entries": [] } } })));
         let out = v.flush();
         assert_eq!(
             out[0],
@@ -1554,18 +1603,18 @@ mod tests {
         v.outgoing(&shell(
             "send",
             ui.clone(),
-            json!({ "message": { "type": "initial_state", "state": { "cells": { "prompt": {} } } } }),
+            json!({ "message": { "type": "state", "state": { "cells": { "prompt": {} } } } }),
         ));
         v.outgoing(&shell(
             "send",
             ui.clone(),
-            json!({ "message": { "type": "state_diff", "patch": [{ "op": "add", "path": "/cells/1", "value": {} }] } }),
+            json!({ "message": { "type": "patch", "patch": [{ "op": "add", "path": "/cells/1", "value": {} }] } }),
         ));
         // (What it relays in turn: further in, its anchors its own.)
         v.outgoing(&shell(
             "send",
             ui,
-            json!({ "message": { "type": "initial_state", "state": { "cells": {} }, "scope": ["1:ui"], "anchor": "1" } }),
+            json!({ "message": { "type": "state", "state": { "cells": {} }, "scope": ["1:ui"], "anchor": "1" } }),
         ));
         let out = v.flush();
         let relayed: Vec<&Value> = out.iter().filter(|m| m.get("scope").is_some()).collect();

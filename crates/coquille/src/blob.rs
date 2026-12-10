@@ -19,10 +19,23 @@
 //!   (`size`: its length so far), or with an `error` ("gone": bytes it no longer keeps). Its
 //!   reference is `stream-<random>`, the same for the same name for the process's lifetime.
 //!
+//! A spec may say `"scope": [...]`: the blob is for that scope under the process's ui (what a
+//! shell run in a shell relays: its process's ui, in its own ui). Under a shell that relays us
+//! (it gave us a salt, as for libraries), specs aren't resolved here but made for it (`forward`):
+//! a file's proof made again with its salt, inline content as is, a stream ours to serve to it
+//! (`{"stream": ref}`, which it asks us for as a process would be: see `fetch_relayed`); each with
+//! its scope, our process's ui's, in front.
+//!
 //! buche asks `{"type": "want", "hash": ref, "range": [start, end], "req", "scope"}` (end
 //! excluded, at most MAX_RANGE bytes), and gets `{"type": "blob", "req", "hash", "offset",
 //! "content", "encoding", "size", "mimetype"}` or an `error`. A blob is only served to the scope
 //! that referred to it (the ui of the process whose state did).
+//!
+//! A stage of a pipeline may read its upstream's blobs too (a filter of a camera's frames): it
+//! asks on its channel as buche would, by reference, `{"type": "want", "blob": ref, "range":
+//! [start, end], "id"}`, and is answered as a stream's process answers, `{"type": "blob", "blob":
+//! ref, "id", "offset", "content", "encoding", "size"?, "mimetype"?}` or with an `error`. It is
+//! served what the pipeline's ui may have: the blobs of its stages' states (router.rs).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -86,8 +99,19 @@ pub struct Blobs {
     streams: RefCell<HashMap<(String, String), String>>,
     /// Files' references, by what they were when declared.
     files: RefCell<HashMap<FileKey, String>>,
-    /// Wants a stream's process has to answer: by request, the reference.
-    pending: RefCell<HashMap<String, String>>,
+    /// Wants a stream's process has to answer: by request, the reference, and who asked (none:
+    /// buche).
+    pending: RefCell<HashMap<String, (String, Option<Asker>)>>,
+    /// The last of the requests made for stages (`stage-<n>`).
+    stage_reqs: std::cell::Cell<u64>,
+}
+
+/// A stage of a pipeline that asked for a stream's bytes (see the header): its router, and the
+/// `id` it gave.
+#[derive(Clone)]
+pub struct Asker {
+    pub router: Weak<Router>,
+    pub id: Value,
 }
 
 impl Blobs {
@@ -110,8 +134,58 @@ impl Blobs {
         Ok(())
     }
 
+    /// Under a shell that relays us: the `$blob` specs in `value` made for it (see the header).
+    pub async fn forward(&self, value: &mut Value, owner: &Owner<'_>, parent_salt: &str) -> anyhow::Result<()> {
+        let mut found = Vec::new();
+        find(value, &mut String::new(), &mut found);
+        for pointer in found {
+            let Some(node) = value.pointer(&pointer) else { continue };
+            let spec = node["$blob"].clone();
+            let mimetype = node.get("mimetype").and_then(Value::as_str).map(str::to_owned);
+            let up = self.forward_one(&spec, mimetype, owner, parent_salt).await?;
+            if let Some(Value::Object(node)) = value.pointer_mut(&pointer) {
+                node.insert("$blob".into(), up);
+            }
+        }
+        Ok(())
+    }
+
+    async fn forward_one(&self, spec: &Value, mimetype: Option<String>, owner: &Owner<'_>, parent_salt: &str) -> anyhow::Result<Value> {
+        let mut scope = vec![json!(owner.scope)];
+        scope.extend(spec_scope(spec).into_iter().map(Value::from));
+        let field = |k: &str| spec.get(k).and_then(Value::as_str);
+        if field("stream").is_some() {
+            let (reference, _) = self.resolve_one(spec, mimetype, owner).await?;
+            return Ok(json!({ "stream": reference, "scope": scope }));
+        }
+        if field("content").is_some() {
+            let mut up = spec.clone();
+            up["scope"] = json!(scope);
+            return Ok(up);
+        }
+        let (Some(file), Some(proof)) = (field("file"), field("proof")) else {
+            bail!("a `$blob` is {{\"file\", \"proof\"}}, {{\"content\"}} or {{\"stream\"}}");
+        };
+        let path = PathBuf::from(file);
+        if !path.is_absolute() {
+            bail!("blob: not an absolute path: {file}");
+        }
+        let given = hex::decode(proof.to_lowercase()).unwrap_or_default();
+        let (p, salt, parent) = (path.clone(), owner.salt.to_owned(), parent_salt.to_owned());
+        let (mac, up) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> { Ok((sample_file(&p, &salt)?.2, sample_file(&p, &parent)?.2)) })
+            .await?
+            .with_context(|| format!("blob: {file}"))?;
+        if !same(&mac, &given) {
+            bail!("blob: the proof does not match {file}");
+        }
+        Ok(json!({ "file": file, "proof": hex::encode(up), "scope": scope }))
+    }
+
     async fn resolve_one(&self, spec: &Value, mimetype: Option<String>, owner: &Owner<'_>) -> anyhow::Result<(String, Option<u64>)> {
         let field = |k: &str| spec.get(k).and_then(Value::as_str);
+        // (For its ui, or a scope under it the spec names.)
+        let scope = std::iter::once(owner.scope.clone()).chain(spec_scope(spec)).collect::<Vec<_>>().join("/");
+        let scope = &scope;
         if let Some(name) = field("stream") {
             let key = (owner.process.to_owned(), name.to_owned());
             let reference = self
@@ -120,7 +194,7 @@ impl Blobs {
                 .entry(key)
                 .or_insert_with(|| format!("stream-{}", hex::encode(rand::random::<[u8; 16]>())))
                 .clone();
-            self.add(&reference, Source::Stream { router: owner.router.clone(), name: name.to_owned() }, mimetype, &owner.scope);
+            self.add(&reference, Source::Stream { router: owner.router.clone(), name: name.to_owned() }, mimetype, scope);
             return Ok((reference, None));
         }
         if let Some(content) = field("content") {
@@ -131,7 +205,7 @@ impl Blobs {
             };
             let reference = format!("sha256:{}", hex::encode(Sha256::digest(&data)));
             let size = data.len() as u64;
-            self.add(&reference, Source::Inline(Rc::new(data)), mimetype, &owner.scope);
+            self.add(&reference, Source::Inline(Rc::new(data)), mimetype, scope);
             return Ok((reference, Some(size)));
         }
         let (Some(file), Some(proof)) = (field("file"), field("proof")) else {
@@ -155,7 +229,7 @@ impl Blobs {
             .entry((path.clone(), size, modified))
             .or_insert_with(|| format!("file-{}", hex::encode(rand::random::<[u8; 16]>())))
             .clone();
-        self.add(&reference, Source::File { path, size, modified }, mimetype, &owner.scope);
+        self.add(&reference, Source::File { path, size, modified }, mimetype, scope);
         Ok((reference, Some(size)))
     }
 
@@ -170,9 +244,21 @@ impl Blobs {
 
     /// Bytes `start..end` of blob `reference`, for `scope` (if it referred to it).
     pub async fn fetch(&self, reference: &str, start: u64, end: u64, scope: &str) -> anyhow::Result<Fetched> {
+        self.fetch_for(reference, start, end, Some(scope)).await
+    }
+
+    /// Bytes of blob `reference`, for the shell that relays us (which checks who may have them).
+    pub async fn fetch_relayed(&self, reference: &str, start: u64, end: u64) -> anyhow::Result<Fetched> {
+        self.fetch_for(reference, start, end, None).await
+    }
+
+    async fn fetch_for(&self, reference: &str, start: u64, end: u64, scope: Option<&str>) -> anyhow::Result<Fetched> {
         let (source, mimetype) = {
             let entries = self.entries.borrow();
-            let entry = entries.get(reference).filter(|e| e.scopes.contains(scope)).ok_or_else(|| anyhow!("no blob {reference} for this scope"))?;
+            let entry = entries
+                .get(reference)
+                .filter(|e| scope.is_none_or(|s| e.scopes.contains(s)))
+                .ok_or_else(|| anyhow!("no blob {reference} for this scope"))?;
             let source = match &entry.source {
                 Source::File { path, size, modified } => Source::File { path: path.clone(), size: *size, modified: *modified },
                 Source::Inline(data) => Source::Inline(data.clone()),
@@ -200,13 +286,23 @@ impl Blobs {
 
     /// A want a stream's process is to answer (request `req`, for `reference`).
     pub fn waiting(&self, req: &str, reference: &str) {
-        self.pending.borrow_mut().insert(req.to_owned(), reference.to_owned());
+        self.pending.borrow_mut().insert(req.to_owned(), (reference.to_owned(), None));
     }
 
-    /// A process's answer to a want: the reference it was for, and its mimetype, if the want was
-    /// one (and the stream that process's).
-    pub fn answered(&self, req: &str, router: &Rc<Router>) -> Option<(String, Option<String>)> {
-        let reference = self.pending.borrow().get(req).cloned()?;
+    /// A want a stream's process is to answer, for a stage of a pipeline: the request to make
+    /// of it.
+    pub fn waiting_for(&self, reference: &str, asker: Asker) -> String {
+        let n = self.stage_reqs.get() + 1;
+        self.stage_reqs.set(n);
+        let req = format!("stage-{n}");
+        self.pending.borrow_mut().insert(req.clone(), (reference.to_owned(), Some(asker)));
+        req
+    }
+
+    /// A process's answer to a want: the reference it was for, its mimetype, and the stage that
+    /// asked (none: buche), if the want was one (and the stream that process's).
+    pub fn answered(&self, req: &str, router: &Rc<Router>) -> Option<(String, Option<String>, Option<Asker>)> {
+        let (reference, asker) = self.pending.borrow().get(req).cloned()?;
         let entries = self.entries.borrow();
         let entry = entries.get(&reference)?;
         let Source::Stream { router: owner, .. } = &entry.source else { return None };
@@ -214,7 +310,7 @@ impl Blobs {
             return None;
         }
         self.pending.borrow_mut().remove(req);
-        Some((reference, entry.mimetype.clone()))
+        Some((reference, entry.mimetype.clone(), asker))
     }
 
     /// What buche is told for a fetch: the fields of a `blob` answer.
@@ -231,6 +327,18 @@ impl Blobs {
         }
         out
     }
+}
+
+/// The scope a spec names, under its process's ui: plain names.
+fn spec_scope(spec: &Value) -> Vec<String> {
+    spec.get("scope")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The JSON pointers of the nodes in `v` whose `$blob` is a spec (an object) to resolve.

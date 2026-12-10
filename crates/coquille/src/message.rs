@@ -1,8 +1,6 @@
-//! Messages, as JSON values: those received (from the terminal, a child, or
-//! routed internally to `["$shell"]`), and those emitted. The protocol is
-//! buche's driver protocol (see ~/bu/buche: src/driver-exchange); most
-//! messages are relayed as they are, so they are kept as JSON throughout.
-//! Those the shell builds itself are built in protocol.rs.
+//! Messages, as JSON values: the requests the shell gets (from buche, through the view; from a
+//! control command's channel, or internally, to `["$shell"]`), and what it says (to the view: see
+//! protocol.rs). Most are passed on as they are, so they are kept as JSON throughout.
 
 use serde_json::Value;
 

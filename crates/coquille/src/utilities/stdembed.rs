@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use coquille::channel::write_all;
+use coquille::channel::{buche_fd, write_all};
 use coquille::util::{DEFAULT_TERMINAL_SIZE, buche_terminal_size, cwd, find_executable, tty_size};
 
 const ESC: u8 = 0x1b;
@@ -22,22 +22,27 @@ const START_LEN: usize = 4;
 const END_SEQ: [u8; 2] = [ESC, SOH];
 
 const DOC: &str = r#"
-stdembed: test harness for the +ssh fd-multiplexing protocol.
+stdembed: carry buche's channel (fd 3) over a command's stdio (ssh, for +ssh).
 
   stdembed --unwrap/-u COMMAND [ARGS...]   (≡ +ssh)
     Runs COMMAND as a subprocess (the "channel").
-    • subprocess stdout  → demux frames → local fds; plain → local stdout
-    • local fd3/fd5      → wrap frames  → subprocess stdin
+    • subprocess stdout  → demux frames → local fd 3; plain → local stdout
+    • local fd 3         → wrap frames  → subprocess stdin
     • local stdin        → subprocess stdin (passthrough)
+    It speaks for the other end: the pid in each ack that comes back (a
+    line with no "type") is made its own.
 
   stdembed --wrap/-w COMMAND [ARGS...]     (opposite end)
-    Runs COMMAND with fd3/fd5 as socketpairs (bidirectional).
-    • own stdin          → demux frames → subprocess fds; plain → subprocess stdin
-    • subprocess fd3/fd5 → wrap frames  → own stdout
+    Runs COMMAND with fd 3 a socketpair (both ways), $BUCHE_FD=3.
+    • own stdin          → demux frames → subprocess fd 3; plain → subprocess stdin
+    • subprocess fd 3    → wrap frames  → own stdout
     • subprocess stdout  → own stdout (passthrough)
 
   stdembed -u stdembed -w COMMAND  ≡  COMMAND
 "#;
+
+/// The fd of buche's channel, at both ends (frames for it carry this number).
+const CHANNEL_FD: i32 = 3;
 
 static LAST_SIG: AtomicI32 = AtomicI32::new(0);
 static MASTER_FD: AtomicI32 = AtomicI32::new(-1);
@@ -49,13 +54,10 @@ static ENV_ROWS: AtomicU16 = AtomicU16::new(0);
 /// The readiness handshake. The wrapping end (-w) announces itself with an
 /// empty frame on fd 0 (READY_FD) as soon as it is set up, its terminal in
 /// raw mode. Until the unwrapping end (-u) has seen a frame (that one, or
-/// any other: an older -w sends no announcement, but its frames mean it runs
-/// too), it leaves fd3/fd5 input unread: sent earlier, it would reach a
+/// any other), it leaves fd-3 input unread: sent earlier, it would reach a
 /// remote terminal still in cooked mode (a login shell starting, say), to be
 /// echoed back as text and then flushed. After READY_TIMEOUT, it stops
 /// waiting (a channel without -w at the other end).
-///
-/// Writing the empty fd-0 frame is a no-op for an -u that predates this.
 const READY_FD: i32 = 0;
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 static PEER_READY: AtomicBool = AtomicBool::new(false);
@@ -64,12 +66,74 @@ fn ready_frame() -> Vec<u8> {
     frame(READY_FD, &[])
 }
 
-/// Where -u sends a frame from the channel: to its local fd (the ready
-/// announcement goes nowhere), and either way, the other end is up.
-fn unwrap_sink(n: i32, d: &[u8]) {
+/// The longest line checked for an ack (acks are short; states can be long).
+const MAX_ACK_LINE: usize = 64 << 10;
+
+/// What -u passes on to its local channel from the other end's: its lines,
+/// as they come, but for acks (a JSON object with no "type"), whose `pid`
+/// becomes `pid`. The other end's processes (the remote cq) claim the
+/// channel with their own pids, which mean nothing here; on this side, we
+/// claim it for them (+ssh, which execs us, may hold the claim already: a
+/// claim by another, live pid would be refused). Frames may split lines: what
+/// follows the last newline waits for the rest.
+struct AckRewriter {
+    pid: u32,
+    pending: Vec<u8>,
+}
+
+impl AckRewriter {
+    fn new(pid: u32) -> Self {
+        AckRewriter { pid, pending: Vec::new() }
+    }
+
+    /// `data`, the next bytes from the other end: what to pass on now.
+    fn feed(&mut self, data: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(data);
+        let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        let rest = self.pending.split_off(end + 1);
+        let lines = std::mem::replace(&mut self.pending, rest);
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines.split_inclusive(|&b| b == b'\n') {
+            match self.rewritten(&line[..line.len() - 1]) {
+                Some(ack) => {
+                    out.extend_from_slice(ack.as_bytes());
+                    out.push(b'\n');
+                }
+                None => out.extend_from_slice(line),
+            }
+        }
+        out
+    }
+
+    /// The line (without its newline), an ack with our pid, if it is one.
+    fn rewritten(&self, line: &[u8]) -> Option<String> {
+        if line.len() > MAX_ACK_LINE {
+            return None;
+        }
+        let mut value: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let obj = value.as_object_mut()?;
+        if obj.contains_key("type") {
+            return None;
+        }
+        obj.insert("pid".into(), self.pid.into());
+        Some(value.to_string())
+    }
+}
+
+/// Where -u sends a frame from the channel: fd 3's to the local channel
+/// (acks rewritten: see AckRewriter), others nowhere (the ready announcement,
+/// say); either way, the other end is up.
+fn unwrap_sink(channel: Option<RawFd>, acks: &mut AckRewriter, n: i32, d: &[u8]) {
     PEER_READY.store(true, Ordering::SeqCst);
-    if n != READY_FD {
-        write_all(n as RawFd, d);
+    if n == CHANNEL_FD
+        && let Some(fd) = channel
+    {
+        let out = acks.feed(d);
+        if !out.is_empty() {
+            write_all(fd, &out);
+        }
     }
 }
 
@@ -429,47 +493,34 @@ fn restore_stdin(old: Option<libc::termios>) {
     }
 }
 
-fn pump_extra_fds(w: &Arc<LockedWriter>, done: &AtomicBool) {
-    let mut watches: Vec<RawFd> = Vec::new();
-    for fd in [3 as RawFd, 5] {
-        let mut st: libc::stat = unsafe { MaybeUninit::zeroed().assume_init() };
-        if unsafe { libc::fstat(fd, &mut st) } == 0 {
-            watches.push(fd);
-        }
-    }
-    // Leave fd3/fd5 input queued until the other end is up (see PEER_READY).
+/// -u: what the local channel (`fd`) says, framed as fd 3's, onto `w`, until
+/// its end; not before the other end is up (see PEER_READY).
+fn pump_channel(fd: RawFd, w: &Arc<LockedWriter>, done: &AtomicBool) {
+    // Leave fd-3 input queued until the other end is up (see PEER_READY).
     let since = std::time::Instant::now();
     while !PEER_READY.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) && since.elapsed() < READY_TIMEOUT {
         thread::sleep(std::time::Duration::from_millis(10));
     }
-    while !watches.is_empty() && !done.load(Ordering::SeqCst) {
-        let mut pfds: Vec<libc::pollfd> = watches
-            .iter()
-            .map(|&fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+    while !done.load(Ordering::SeqCst) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, 500) };
         if r < 0 {
             if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             break;
         }
-        let mut dead: Vec<RawFd> = Vec::new();
-        for p in &pfds {
-            if p.revents != 0 {
-                let chunk = fd_read(p.fd, 4096);
-                if chunk.is_empty() {
-                    dead.push(p.fd);
-                } else {
-                    w.write(&frame(p.fd, &chunk));
-                }
+        if pfd.revents != 0 {
+            let chunk = fd_read(fd, 4096);
+            if chunk.is_empty() {
+                break;
             }
+            w.write(&frame(CHANNEL_FD, &chunk));
         }
-        watches.retain(|f| !dead.contains(f));
     }
 }
 
@@ -595,10 +646,14 @@ fn finish(child: Child, old: Option<libc::termios>, fds: &[RawFd]) -> ! {
 }
 
 /// -u: run the channel command; demultiplex what it outputs, and multiplex
-/// our fd3/fd5 into its input (see DOC).
+/// our channel (fd 3) into its input (see DOC).
 fn run_unwrap(cmd: &[OsString]) -> ! {
     let pty = want_pty();
-    let env: BTreeMap<OsString, OsString> = env::vars_os().collect();
+    let channel = buche_fd();
+    // (The channel is ours to carry, not the command's: it doesn't get the fd.)
+    let mut env: BTreeMap<OsString, OsString> = env::vars_os().collect();
+    env.remove(&OsString::from("BUCHE_FD"));
+    env.remove(&OsString::from("BUCHE_CHANNEL"));
     if !pty {
         let path = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
         let prog = cmd[0].to_string_lossy();
@@ -617,8 +672,9 @@ fn run_unwrap(cmd: &[OsString]) -> ! {
         let (w, done, fd) = (w_out, done.clone(), child.output);
         thread::spawn(move || {
             let mut parser = StreamParser::new();
+            let mut acks = AckRewriter::new(std::process::id());
             pump(fd, |chunk| {
-                parser.feed(chunk, &mut |d| w.write(d), &mut |n, d| unwrap_sink(n, d))
+                parser.feed(chunk, &mut |d| w.write(d), &mut |n, d| unwrap_sink(channel, &mut acks, n, d))
             });
             done.store(true, Ordering::SeqCst);
         });
@@ -632,21 +688,24 @@ fn run_unwrap(cmd: &[OsString]) -> ! {
             }
         });
     }
-    thread::spawn(move || pump_extra_fds(&w_child, &done));
+    if let Some(fd) = channel {
+        thread::spawn(move || pump_channel(fd, &w_child, &done));
+    }
 
     finish(child, old, &[])
 }
 
-/// -w: run the command with fd3/fd5 (see DOC); demultiplex our input into
-/// its, and multiplex its fd4/fd5 into our output.
+/// -w: run the command with a channel on fd 3 (see DOC); demultiplex our
+/// input into its, and multiplex what it says on fd 3 into our output.
 fn run_wrap(cmd: &[OsString]) -> ! {
     let pty = want_pty();
-    let (pipe3_r, pipe3_w) = make_pipe();
-    let (pipe4_r, pipe4_w) = make_pipe();
-    let (local5, remote5) = make_socketpair();
+    let (local3, remote3) = make_socketpair();
     let mut env: BTreeMap<OsString, OsString> = env::vars_os().collect();
-    env.insert(OsString::from("BUCHE_CONTROL_FD"), OsString::from("5"));
-    let child = spawn(cmd, &env, pty, &[(3, pipe3_r), (4, pipe4_w), (5, remote5)], &[local5]);
+    env.insert(OsString::from("BUCHE_FD"), OsString::from(CHANNEL_FD.to_string()));
+    // (No greeting: one inherited would describe another socket.)
+    env.remove(&OsString::from("BUCHE_CHANNEL"));
+    env.remove(&OsString::from("BUCHE_CONTROL_FD"));
+    let child = spawn(cmd, &env, pty, &[(CHANNEL_FD, remote3)], &[local3]);
     let w_out = LockedWriter::new(1);
     let w_in = LockedWriter::new(child.input);
     let old = grab_raw_stdin();
@@ -661,10 +720,10 @@ fn run_wrap(cmd: &[OsString]) -> ! {
         thread::spawn(move || {
             let mut parser = StreamParser::new();
             pump(0, |chunk| {
-                parser.feed(chunk, &mut |d| w_in.write(d), &mut |n, d| match n {
-                    3 => write_all(pipe3_w, d),
-                    5 => write_all(local5, d),
-                    _ => {}
+                parser.feed(chunk, &mut |d| w_in.write(d), &mut |n, d| {
+                    if n == CHANNEL_FD {
+                        write_all(local3, d)
+                    }
                 })
             });
             if !pty {
@@ -672,13 +731,9 @@ fn run_wrap(cmd: &[OsString]) -> ! {
             }
         });
     }
-    {
-        let w = w_out.clone();
-        thread::spawn(move || pump_framed(pipe4_r, 4, &w));
-    }
-    thread::spawn(move || pump_framed(local5, 5, &w_out));
+    thread::spawn(move || pump_framed(local3, CHANNEL_FD, &w_out));
 
-    finish(child, old, &[pipe3_w, pipe4_r, local5])
+    finish(child, old, &[local3])
 }
 
 fn py_repr(s: &str) -> String {
@@ -741,5 +796,43 @@ fn main() -> ! {
     } else {
         eprintln!("stdembed: unknown flag {}", py_repr(&flag.to_string_lossy()));
         exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acks_get_our_pid() {
+        let mut acks = AckRewriter::new(42);
+        let out = acks.feed(b"{\"protocol\":1,\"pid\":9999}\n{\"type\":\"state\",\"state\":{\"pid\":1}}\n");
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let ack: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(ack["pid"], 42);
+        assert_eq!(ack["protocol"], 1);
+        assert_eq!(lines[1], "{\"type\":\"state\",\"state\":{\"pid\":1}}");
+    }
+
+    #[test]
+    fn lines_split_across_frames_wait() {
+        let mut acks = AckRewriter::new(7);
+        assert!(acks.feed(b"{\"protocol\":1,").is_empty());
+        let out = acks.feed(b"\"pid\":5}\nnot json\n{\"pro");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.ends_with("\nnot json\n"));
+        let ack: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(ack["pid"], 7);
+        let out = acks.feed(b"tocol\":1}\n");
+        let ack: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(ack["pid"], 7);
+    }
+
+    #[test]
+    fn other_lines_pass_as_they_are() {
+        let mut acks = AckRewriter::new(7);
+        let input = b"[1, 2]\n  {\"type\": \"patch\", \"patch\": []}\n\n";
+        assert_eq!(acks.feed(input), input.to_vec());
     }
 }

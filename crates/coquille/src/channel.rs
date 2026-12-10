@@ -1,22 +1,46 @@
-//! buche's control channel, as the shell and its companion tools speak on it:
-//! JSON lines, on the fd $BUCHE_CONTROL_FD says.
+//! buche's channel, as the shell and its companion tools speak on it: JSON lines, both ways, on
+//! the fd $BUCHE_FD names (3: a socket). The first line a process writes is its ack (see
+//! `ack`); what follows is the protocol (see router.rs, and buche's docs/protocol.md).
 
 use std::os::fd::RawFd;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
-/// The control channel's fd, as $BUCHE_CONTROL_FD says (open or not).
-pub fn control_fd_var() -> Option<RawFd> {
-    std::env::var("BUCHE_CONTROL_FD").ok()?.parse().ok()
+use crate::util::merged;
+
+/// The protocol version spoken on the channel.
+pub const PROTOCOL: i64 = 1;
+
+/// This process's channel, if it has one: the fd $BUCHE_FD names, if open; or fd 3 if $BUCHE_FD is
+/// unset and fd 3 is a socket (outside of buche, the variable may be inherited without the fd).
+pub fn buche_fd() -> Option<RawFd> {
+    let open = |fd: RawFd| {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st)
+    };
+    match std::env::var("BUCHE_FD") {
+        Ok(v) => {
+            let fd = v.parse().ok()?;
+            open(fd).map(|_| fd)
+        }
+        Err(_) => open(3)
+            .filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFSOCK)
+            .map(|_| 3),
+    }
 }
 
-/// The control channel, if there is one: $BUCHE_CONTROL_FD's, if it is open
-/// (outside of buche, the variable may be inherited without the fd).
-pub fn control_fd() -> Option<RawFd> {
-    let fd = control_fd_var()?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(fd)
+/// A process's ack (the first line it writes on its channel): the protocol, its pid, and how it
+/// takes part (`fields`: `feedback_down`, `reads`...; null for the defaults).
+pub fn ack(fields: Value) -> Value {
+    merged(json!({ "protocol": PROTOCOL, "pid": std::process::id() }), fields)
+}
+
+/// This process's channel, its ack (with `fields`: see `ack`) written; None outside of buche.
+pub fn claim(fields: Value) -> Option<RawFd> {
+    let fd = buche_fd()?;
+    write_line(fd, &ack(fields).to_string());
+    Some(fd)
 }
 
 /// Wait until `fd` is ready for `events` (POLLIN, POLLOUT...).

@@ -2,10 +2,9 @@
 //!  - a PTY for stdin/stdout/stderr (or pipes, in pipelines);
 //!  - fd 3, the new protocol's channel (both ways; see router.rs), its
 //!    greeting in $BUCHE_CHANNEL;
-//!  - $BUCHE_FD (3) names it, as buche names cq's;
-//!  - (fds 4 and 5, the old data and control channels, are closed in the child).
+//!  - $BUCHE_FD (3) names it, as buche names cq's.
 //!
-//! Its output comes out of `events()` as protocol messages.
+//! Its output comes out of `events()` as the shell's messages (see protocol.rs).
 //!
 //! Before it execs, the child starts a session of its own and takes its PTY
 //! as controlling terminal (setsid + TIOCSCTTY): programs like less or emacs
@@ -13,7 +12,7 @@
 //! PTY, not the one the shell itself runs in.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
@@ -26,8 +25,6 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, spawn_local};
 
-use crate::approval::OPEN_TO_ALL;
-use crate::channel::json_lines;
 use crate::fdio::{FdStream, Writer, dup_cloexec, pipe, set_cloexec, spawn_writer};
 use crate::history::history_file;
 use crate::library::{LIB_SALT_ENV, LibraryFiles, forward_library, new_salt, verify_library};
@@ -53,26 +50,6 @@ pub enum OpenMode {
     ReadWrite,
 }
 
-/// What requests of a cell a process leaves to the shell: all, or these types.
-#[derive(Clone, Debug)]
-pub enum Delegate {
-    All,
-    Types(Vec<String>),
-}
-
-/// The requests a process leaves to the shell running it, by the cell they
-/// are about (its address under the process's, as a key: see address_key).
-/// A process says so with the `delegate` of a cell it configures, which is
-/// the shell's alone: it doesn't go on to the terminal. Such requests no
-/// longer reach the process: the shell acts on them as on requests about the
-/// process itself (see Shell::receive).
-pub type Delegations = HashMap<String, Delegate>;
-
-/// The key of an address in Delegations.
-pub fn address_key(address: &[String]) -> String {
-    serde_json::to_string(address).unwrap_or_default()
-}
-
 pub struct ProcessOptions {
     pub cols: u16,
     pub rows: u16,
@@ -91,12 +68,8 @@ pub struct ProcessOptions {
     pub libraries: Option<Rc<LibraryFiles>>,
     /// The salt this shell got from the one above it, if any (see library.rs).
     pub parent_salt: Option<String>,
-    /// Where the requests the process leaves to this shell are recorded (see
-    /// Delegations). Without it, they are dropped all the same.
-    pub delegations: Option<Rc<RefCell<Delegations>>>,
-    /// Whether it may address the shell (["$shell"]) for more than its own
-    /// stdout's mode (see approval.rs); if not, why, for the error it gets
-    /// if it tries.
+    /// Whether it may address the shell (["$shell"]: see approval.rs); if not, why, for the
+    /// error it gets if it tries.
     pub privileged: bool,
     pub refusal: String,
     /// The ids of the stages before and after it, in a pipeline (for its
@@ -114,10 +87,6 @@ pub(crate) struct Shared {
     /// to it: whichever comes first takes the process's placeholder over).
     declared: RefCell<HashSet<&'static str>>,
     stdout_look: RefCell<Value>,
-    /// Whether stdout is text for the GUI (`$frame`) rather than the
-    /// terminal's (`$stdout`).
-    gui: Cell<bool>,
-    pipe_stdout: bool,
 }
 
 impl Shared {
@@ -131,8 +100,8 @@ impl Shared {
         view_addr(&self.process_id, view)
     }
 
-    /// Send `message` to one of the process's views (`$stdout` or `$frame`),
-    /// declaring it first if need be.
+    /// Send `message` to one of the process's views (`$stdout` or `$ui`), declaring it first if
+    /// need be.
     pub(crate) fn send_to(&self, view: &'static str, view_kind: &str, message: Value) {
         if self.declared.borrow_mut().insert(view) {
             let look = if view == "$stdout" {
@@ -152,16 +121,7 @@ impl Shared {
         if text.is_empty() {
             return;
         }
-        if self.gui.get() && !self.pipe_stdout {
-            let data = json!({ "$schema": "buche:text", "text": text, "stream": "stdout" });
-            self.send_to("$frame", "frame", protocol::data(data));
-        } else {
-            self.send_to(
-                "$stdout",
-                "terminal",
-                json!({ "type": "text", "stream": "stdout", "text": text }),
-            );
-        }
+        self.send_to("$stdout", "terminal", json!({ "type": "text", "stream": "stdout", "text": text }));
     }
 }
 
@@ -198,11 +158,10 @@ pub struct Process {
     stdin_gone: Rc<StdinGone>,
     stdout_stop: RefCell<Option<oneshot::Sender<()>>>,
     router: Option<Rc<Router>>,
-    control: Writer,
 }
 
 /// In the child, between fork and exec: put the fds in place (`map[i]`
-/// becomes fd i), start a session, and take the PTY as controlling terminal
+/// becomes fd i; -1: fd i is closed), start a session, and take the PTY as controlling terminal
 /// (the first of fds 0-2 that is a tty: fd 0 may be a pipe, in a pipeline).
 /// On BSD/macOS, TIOCSCTTY also sets the foreground process group, so that
 /// programs reading /dev/tty don't get SIGTTIN. Only async-signal-safe calls.
@@ -211,17 +170,22 @@ fn child_setup(map: &[RawFd; 6]) -> io::Result<()> {
         // (Out of the way first: a source may be one of the fds 0-5.)
         let mut moved = [-1; 6];
         for (i, &fd) in map.iter().enumerate() {
+            if fd < 0 {
+                continue;
+            }
             moved[i] = libc::fcntl(fd, libc::F_DUPFD, 10);
             if moved[i] < 0 {
                 return Err(io::Error::last_os_error());
             }
         }
         for (i, &fd) in moved.iter().enumerate() {
-            if libc::dup2(fd, i as i32) < 0 {
+            if fd < 0 {
+                libc::close(i as i32);
+            } else if libc::dup2(fd, i as i32) < 0 {
                 return Err(io::Error::last_os_error());
             }
         }
-        for fd in moved {
+        for fd in moved.into_iter().filter(|&fd| fd >= 0) {
             libc::close(fd);
         }
         libc::setsid();
@@ -240,20 +204,14 @@ fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((a.into(), b.into()))
 }
 
-fn json_line(value: &Value) -> Vec<u8> {
-    let mut line = serde_json::to_vec(value).unwrap_or_default();
-    line.push(b'\n');
-    line
-}
-
-/// What the control channel's handler needs (see on_control).
+/// What the channel's router needs of the shell's side of a process: its libraries and blobs,
+/// and its say in the shell (see to_shell).
 pub(crate) struct Control {
     shared: Rc<Shared>,
     cmd: String,
     libraries: Option<Rc<LibraryFiles>>,
     salt: String,
     parent_salt: Option<String>,
-    delegations: Option<Rc<RefCell<Delegations>>>,
     privileged: bool,
     refusal: String,
 }
@@ -263,11 +221,12 @@ impl Control {
     /// process's, whose stage `router` is, drawn in the ui of process `drawn_by` (see blob.rs).
     pub(crate) async fn resolve_blobs(&self, value: &mut Value, router: std::rc::Weak<crate::router::Router>, drawn_by: &str) -> anyhow::Result<()> {
         let Some(libraries) = &self.libraries else { anyhow::bail!("blobs are not supported here") };
-        if self.parent_salt.is_some() {
-            anyhow::bail!("blobs are not supported in a shell run in a shell yet");
-        }
         let owner = crate::blob::Owner { process: &self.shared.process_id, scope: format!("{drawn_by}:ui"), salt: &self.salt, router };
-        libraries.blobs.resolve(value, &owner).await
+        // (Under a shell that relays us: made for it, which serves them (blob.rs).)
+        match &self.parent_salt {
+            Some(parent) => libraries.blobs.forward(value, &owner, parent).await,
+            None => libraries.blobs.resolve(value, &owner).await,
+        }
     }
 
     /// The blobs this shell serves, if it serves any.
@@ -279,78 +238,21 @@ impl Control {
         self.shared.emit(protocol::error(&anyhow::anyhow!(message)));
     }
 
-    /// A message on fd 5, from the process: re-addressed under this one,
-    /// checked, and passed on (to the terminal, or to the shell).
-    pub(crate) async fn on_control(&self, mut message: Value) {
+    /// A message for the shell (`to: ["$shell"]`), from the process on its channel: re-addressed
+    /// under it (a `from` of ["$proc", ...rest] becomes ["$proc", "cq", id, ...rest]), and
+    /// passed on if it may address the shell (control commands only: see approval.rs).
+    pub(crate) async fn to_shell(&self, mut message: Value) {
         let id = &self.shared.process_id;
-        // A process's `from` must start with ["$proc"] (strict). This
-        // process's address (["cq", id]) is spliced in right after it, so a
-        // child `from` of ["$proc", ...rest] becomes ["$proc", "cq", id,
-        // ...rest] within this shell's sub-tree.
         let prefix = process_addr(id);
-        let Some(from) = address_of(message.get("from")).and_then(|f| qualify(&f, &prefix)) else {
-            let from = message.get("from").cloned().unwrap_or(Value::Null);
-            return self.error(format!(
-                "Process {id}: message 'from' must start with \"$proc\" (got {from})"
-            ));
+        let from = message.get("from").cloned().unwrap_or_else(|| json!(["$proc"]));
+        let Some(from) = address_of(Some(&from)).and_then(|f| qualify(&f, &prefix)) else {
+            return self.error(format!("Process {id}: message 'from' must start with \"$proc\" (got {from})"));
         };
-        let Some(obj) = message.as_object_mut() else { return };
-        obj.insert("from".into(), json!(from));
-
-        if kind(&message) == "configure"
-            && let Some(delegate) = message.as_object_mut().and_then(|o| o.remove("delegate"))
-        {
-            let key = address_key(&from[prefix.len()..]);
-            let types: Option<Vec<String>> = delegate
-                .as_array()
-                .and_then(|a| a.iter().map(|t| t.as_str().map(str::to_owned)).collect());
-            if let Some(delegations) = &self.delegations {
-                let mut delegations = delegations.borrow_mut();
-                match (delegate, types) {
-                    (Value::Bool(true), _) => drop(delegations.insert(key, Delegate::All)),
-                    (_, Some(types)) => drop(delegations.insert(key, Delegate::Types(types))),
-                    (Value::Bool(false), _) => drop(delegations.remove(&key)),
-                    _ => {}
-                }
-            }
-        }
-
-        if kind(&message) == "library" {
-            return self.declare_library(&message, json!(from)).await;
-        }
-
-        // `buche_action` runs one of the terminal's interface actions on the
-        // cell this process shows: for control commands only (see
-        // approval.rs), whoever it is addressed to (it usually bubbles up to
-        // ["$term"] — through this shell, so this is where it is checked).
-        if kind(&message) == "buche_action" && !self.privileged {
+        if !self.privileged {
             let (cmd, what, why) = (&self.cmd, kind(&message), &self.refusal);
-            return self.error(format!("Process {id} ({cmd}) may not send {what:?}: {why}"));
+            return self.error(format!("Process {id} ({cmd}) may not send {what:?} to the shell: {why}"));
         }
-
-        // Route based on `to`:
-        //   ["$shell"]    → handled by this shell (see Shell::emit).
-        //   ["$proc", …]  → refused: a process may not address another one.
-        //   anything else → bubbled up unchanged (["$term"], …).
-        match crate::message::to_head(&message) {
-            Some("$proc") => {
-                let to = &message["to"];
-                return self.error(format!("Process {id} may not address another process (to: {to})"));
-            }
-            // ["$shell"] is for control commands only (see approval.rs), but
-            // for what is about the process itself.
-            Some("$shell") if !self.privileged && !OPEN_TO_ALL.contains(&kind(&message)) => {
-                let (cmd, what, why) = (&self.cmd, kind(&message), &self.refusal);
-                return self.error(format!(
-                    "Process {id} ({cmd}) may not send {what:?} to the shell: {why}"
-                ));
-            }
-            _ => {}
-        }
-        // Default the target to the terminal when the child didn't say.
-        if message.get("to").is_none() {
-            message["to"] = json!(protocol::TERM);
-        }
+        message["from"] = json!(from);
         self.shared.emit(message);
     }
 
@@ -404,7 +306,6 @@ impl Process {
             redirects,
             libraries,
             parent_salt,
-            delegations,
             privileged,
             refusal,
             upstream,
@@ -425,10 +326,10 @@ impl Process {
         set_cloexec(&pty.master)?;
         set_cloexec(&pty.slave)?;
 
-        // The fds the child gets (0 to 5), and those we hold for it until
-        // it is started.
+        // The fds the child gets (0 to 5; -1: closed), and those we hold for it until it is
+        // started. (Fds 4 and 5 are closed unless a redirection puts something there.)
         let slave = pty.slave.as_raw_fd();
-        let mut map = [slave; 6];
+        let mut map = [slave, slave, slave, -1, -1, -1];
         let mut held: Vec<OwnedFd> = vec![pty.slave];
         let mut stdin_w = None;
         let mut stdout_r = None;
@@ -446,16 +347,11 @@ impl Process {
             held.push(w);
             stdout_r = Some(r);
         }
-        let mut parent_ends = Vec::new();
-        for fd in 3..6 {
-            let (parent, child) = socket_pair()?;
-            map[fd] = child.as_raw_fd();
-            held.push(child);
-            parent_ends.push(parent);
-        }
-        let channel_child = map[3];
-        let (dataout_child, control_child) = (map[4], map[5]);
-        let [channel_p, dataout_p, control_p]: [OwnedFd; 3] = parent_ends.try_into().unwrap();
+        // fd 3: the channel (see router.rs).
+        let (channel_p, channel_end) = socket_pair()?;
+        let channel_child = channel_end.as_raw_fd();
+        map[3] = channel_child;
+        held.push(channel_end);
 
         for redirect in &redirects {
             match redirect {
@@ -490,14 +386,6 @@ impl Process {
         if !pipe_stdout {
             stdout_r = None;
         }
-
-        // fds 4 and 5 (the old data and control channels) are no more: closed in the child,
-        // unless a redirection put something there.
-        let unused: Vec<i32> = [(4, dataout_child), (5, control_child)]
-            .into_iter()
-            .filter(|&(fd, end)| map[fd] == end)
-            .map(|(fd, _)| fd as i32)
-            .collect();
         let salt = new_salt();
         // The greeting, if fd 3 is still the channel (a redirection may have
         // sent it elsewhere).
@@ -523,29 +411,24 @@ impl Process {
         command
             .args(args)
             .env_clear()
-            .envs(&env)
+            .envs(env.iter().filter(|(k, _)| !outer_terminal(k)))
             .envs([
                 ("TERM", "xterm-256color".to_owned()),
                 ("COLORTERM", "truecolor".to_owned()),
+                // (The terminal it's in: buche's, not the one buche was started from.)
+                ("TERM_PROGRAM", "buche".to_owned()),
                 ("BUCHE_PTY_COLS", cols.to_string()),
                 ("BUCHE_PTY_ROWS", rows.to_string()),
                 ("BUCHE_HISTORY_FILE", history_file().to_string_lossy().into_owned()),
                 (LIB_SALT_ENV, salt.clone()),
             ])
             .current_dir(&cwd);
-        command.env_remove("BUCHE_CONTROL_FD");
         match &greeting {
             Some(greeting) => command.env(router::GREETING_ENV, greeting).env("BUCHE_FD", "3"),
             None => command.env_remove(router::GREETING_ENV).env_remove("BUCHE_FD"),
         };
         unsafe {
-            command.pre_exec(move || {
-                child_setup(&map)?;
-                for &fd in &unused {
-                    libc::close(fd);
-                }
-                Ok(())
-            });
+            command.pre_exec(move || child_setup(&map));
         }
         let child = command.spawn();
         // The child has them now (or never will).
@@ -557,8 +440,6 @@ impl Process {
             tx: RefCell::new(Some(tx)),
             declared: RefCell::default(),
             stdout_look: RefCell::new(json!({})),
-            gui: Cell::new(false),
-            pipe_stdout,
         });
         let (exited_tx, exited) = watch::channel(false);
         let stdin_gone = Rc::new(StdinGone::default());
@@ -574,24 +455,19 @@ impl Process {
             }
             None => None,
         };
-        let control_fd = dup_cloexec(control_p.as_raw_fd())?;
-        let control_writer = spawn_writer(FdStream::new(control_fd)?, None);
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let (stdout_stop_tx, stdout_stop_rx) = oneshot::channel();
 
         let pid = child.as_ref().ok().and_then(|c| c.id()).map(|p| p as i32);
 
-        // fd 5: the control channel. Its messages are handled in order: a
-        // library declaration is checked before what follows is passed on,
-        // so that the GUI content using it never overtakes it.
+        // What the channel's router needs of this side (see Control).
         let control = Rc::new(Control {
             shared: shared.clone(),
             cmd: cmd.to_owned(),
             libraries,
             salt,
             parent_salt,
-            delegations,
             privileged,
             refusal,
         });
@@ -614,7 +490,6 @@ impl Process {
             stdin_gone: stdin_gone.clone(),
             stdout_stop: RefCell::new(Some(stdout_stop_tx)),
             router: router.clone(),
-            control: control_writer,
         });
 
         let mut child = match child {
@@ -651,31 +526,14 @@ impl Process {
         });
         let stdout_task = stdout_task.transpose()?;
 
-        // fd 4: the data channel — JSON values for the process's GUI.
-        let data_shared = shared.clone();
-        let data_task = spawn_local(json_lines(FdStream::new(dataout_p)?, move |data| {
-            data_shared.send_to("$frame", "frame", protocol::data(data));
-            async { true }
-        }));
-
         let channel_task = match router {
             Some(router) => Some(spawn_local(router.run(FdStream::new(channel_p)?))),
             None => None,
         };
-        let control_task = spawn_local(json_lines(FdStream::new(control_p)?, move |message| {
-            let control = control.clone();
-            async move {
-                control.on_control(message).await;
-                true
-            }
-        }));
-
         spawn_local(async move {
             let status = child.wait().await;
             stdin_gone.mark();
             // What it said before it ended comes before its close.
-            let _ = data_task.await;
-            let _ = control_task.await;
             if let Some(task) = channel_task {
                 let _ = task.await;
             }
@@ -703,11 +561,6 @@ impl Process {
     /// look::terminal_decorations).
     pub fn set_stdout_look(&self, look: Value) {
         *self.shared.stdout_look.borrow_mut() = look;
-    }
-
-    /// What stdout is: the terminal's ("text"), or text for the GUI ("gui").
-    pub fn set_stdout_mode(&self, mode: &Value) {
-        self.shared.gui.set(mode == "gui");
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -771,14 +624,11 @@ impl Process {
         }
     }
 
-    /// Send a message on the control channel (fd 5).
-    /// Tell the process something: on its channel (fd 3), if it claimed it; else on the old
-    /// control socket (which it no longer has: nothing).
-    pub fn write_control(&self, value: &Value) {
-        if self.router.as_ref().is_some_and(|r| r.tell(value)) {
-            return;
+    /// Tell the process something (a daemon's events, say) on its channel (fd 3), if it claimed it.
+    pub fn tell(&self, value: &Value) {
+        if let Some(router) = &self.router {
+            router.tell(value);
         }
-        let _ = self.control.send(json_line(value));
     }
 
     /// Send it a signal (SIGTERM by default), if it still runs.
@@ -863,4 +713,16 @@ async fn read_stdout_pipe(mut stream: FdStream, shared: Rc<Shared>, mut stop: on
         }
     }
     shared.emit_stdout(decoder.finish());
+}
+
+/// Variables saying what terminal a process is in, of the one buche (or cq) was started from: a
+/// program run here is not in it. Believing it's in tmux, in iTerm, it would speak to them (tmux's
+/// passthrough, iTerm's images; synchronized updates off).
+fn outer_terminal(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "TMUX", "TMUX_PANE", "STY", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "TERM_FEATURES",
+        "LC_TERMINAL", "LC_TERMINAL_VERSION", "VTE_VERSION", "WT_SESSION", "WT_PROFILE_ID", "TERMINAL_EMULATOR",
+    ];
+    const PREFIXES: &[&str] = &["ITERM_", "KITTY_", "WEZTERM_", "ALACRITTY_", "KONSOLE_", "GHOSTTY_"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }

@@ -1,8 +1,6 @@
-//! The messages coquille and its companion tools build, in one place: what
-//! goes up to the terminal (`["$term"]`), and what a frame is sent. Their
-//! shapes are buche's driver protocol (see ~/bu/buche: src/driver-exchange,
-//! and its `incoming.schema.json`); messages relayed as they come are not
-//! built here.
+//! The shell's own messages, in one place: what its parts say "to the terminal" (`["$term"]`),
+//! which the view (view.rs) turns into what buche is told (its state, as patches), and what is
+//! for the shell itself (`["$shell"]`). This vocabulary is internal: buche sees none of it.
 
 use serde_json::{Value, json};
 
@@ -20,7 +18,7 @@ pub fn process_addr(id: &str) -> Vec<String> {
     vec!["$proc".into(), "cq".into(), id.into()]
 }
 
-/// The address of `view` (`$stdout`, `$frame`, `?`) of the shell's process
+/// The address of `view` (`$stdout`, `$ui`, `?`) of the shell's process
 /// `id`.
 pub fn view_addr(id: &str, view: &str) -> Vec<String> {
     let mut addr = process_addr(id);
@@ -39,8 +37,8 @@ pub fn configure(from: impl Into<Value>, fields: Value) -> Value {
     to_term("configure", from, fields)
 }
 
-/// A `send` of `message` (a command for the view: see html, data...) to the
-/// view at `from`.
+/// A `send` of `message` to the view at `from` (text for a terminal, what a `$ui` is drawn
+/// from).
 pub fn send(from: impl Into<Value>, message: Value) -> Value {
     to_term("send", from, json!({ "message": message }))
 }
@@ -50,12 +48,9 @@ pub fn reset(from: impl Into<Value>) -> Value {
     to_term("reset", from, Value::Null)
 }
 
-/// A `buche_action`: ask the terminal to run one of its interface actions
-/// (the ones the user's keys and menus run) on the entry the process at
-/// `from` shows. `action` is `{"id", args?}`, the id the action registry
-/// knows (buche's src/actions.ts; see its _buche_action.ts).
-pub fn buche_action(from: impl Into<Value>, action: Value) -> Value {
-    to_term("buche_action", from, json!({ "action": action }))
+/// A `clear_prompt`: the prompt's stream loses the cells of what has ended (see View::clear).
+pub fn clear_prompt() -> Value {
+    to_term("clear_prompt", SELF, Value::Null)
 }
 
 /// How something ended, for a `close`.
@@ -117,24 +112,6 @@ pub fn to_shell(event: Value) -> Value {
     merged(json!({ "to": ["$shell"] }), event)
 }
 
-// The commands a frame is sent (see send).
-
-/// Load `content` (a page) in the frame.
-pub fn html(content: &str) -> Value {
-    json!({ "type": "html", "content": content })
-}
-
-/// Hand the page `data` (dispatched on its `$schema`: see register_schemas).
-pub fn data(data: Value) -> Value {
-    json!({ "type": "data", "data": data })
-}
-
-/// Have the page handle the `data` of each `$schema` with its function
-/// (JavaScript source, `(data) => ...`).
-pub fn register_schemas(schemas: Value) -> Value {
-    json!({ "type": "register_schemas", "schemas": schemas })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,16 +128,16 @@ mod tests {
             r#"{"type":"reset","from":["$proc"],"to":["$term"]}"#
         );
         assert_eq!(
-            buche_action(SELF, json!({ "id": "clearPrompt" })).to_string(),
-            r#"{"type":"buche_action","from":["$proc","cq"],"to":["$term"],"action":{"id":"clearPrompt"}}"#
+            clear_prompt().to_string(),
+            r#"{"type":"clear_prompt","from":["$proc","cq"],"to":["$term"]}"#
         );
         assert_eq!(
             prompt_configure(json!({ "focus": true })).to_string(),
             r#"{"type":"configure","kind":"prompt","from":["$proc","cq"],"to":["$term"],"focus":true}"#
         );
         assert_eq!(
-            send(view_addr("1", "$frame"), data(json!(1))).to_string(),
-            r#"{"type":"send","from":["$proc","cq","1","$frame"],"to":["$term"],"message":{"type":"data","data":1}}"#
+            send(view_addr("1", "$ui"), json!(1)).to_string(),
+            r#"{"type":"send","from":["$proc","cq","1","$ui"],"to":["$term"],"message":1}"#
         );
     }
 }

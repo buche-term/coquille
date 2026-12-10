@@ -2,16 +2,15 @@
 //! on the fd $BUCHE_FD names (3 if unset, when it's a socket): an ack, buche's welcome, then
 //! its view as a state and patches (see view.rs); buche answers with what the user does.
 //!
-//! Without buche: `--stdout` prints the shell's own messages (its cells, as they were said to
-//! the old terminal), and `--view` the view's protocol messages; both read requests on stdin.
+//! Without buche: `--stdout` prints the shell's own messages (its cells, before the view: see
+//! protocol.rs), and `--view` the view's protocol messages; both read requests on stdin.
 
-use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
 use coquille::Shell;
-use coquille::channel::json_lines;
+use coquille::channel::{ack, buche_fd, json_lines};
 use coquille::fdio::{FdStream, dup_cloexec};
 use coquille::protocol::SELF;
 use coquille::util::terminal_size;
@@ -42,25 +41,12 @@ struct Cli {
 }
 
 /// How often terminal output is drawn, at most, during a burst.
-const FRAME: Duration = Duration::from_millis(33);
+const FRAME: Duration = Duration::from_millis(16);
 
-/// buche's channel: the fd $BUCHE_FD names, if open; or fd 3 if $BUCHE_FD is unset and it is
-/// a socket.
-fn buche_fd() -> Option<RawFd> {
-    let open = |fd: RawFd| {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st)
-    };
-    match std::env::var("BUCHE_FD") {
-        Ok(v) => {
-            let fd = v.parse().ok()?;
-            open(fd).map(|_| fd)
-        }
-        Err(_) => open(3)
-            .filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFSOCK)
-            .map(|_| 3),
-    }
-}
+/// How long terminal output waits for more before it's drawn: a program's redraw comes in several
+/// reads (a PTY's are small), and drawn after the first, half of it shows for a frame. (Programs
+/// that say where theirs start and end, synchronized updates, are drawn whole anyway: screen.rs.)
+const SETTLE: Duration = Duration::from_millis(3);
 
 /// Read JSON lines from `input` into `tx` (lines that aren't JSON are skipped).
 async fn read_messages(input: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<Value>) {
@@ -150,7 +136,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     // The handshake: our ack, then buche's welcome (what comes before it is not for us).
     if fd.is_some() {
-        let _ = out.send(json!({ "protocol": 1, "pid": std::process::id() }));
+        let _ = out.send(ack(Value::Null));
         loop {
             match peer_rx.recv().await {
                 Some(m) if m["type"] == "welcome" => break,
@@ -165,9 +151,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let relay = tokio::task::spawn_local(async move {
         let mut last = Instant::now() - FRAME;
         let mut peer_open = true;
+        // (Since when terminal output waits to be drawn.)
+        let mut since: Option<Instant> = None;
         loop {
             let (pending, only_frames) = view.pending();
-            let due = if only_frames { last + FRAME } else { Instant::now() };
+            since = if pending { Some(since.unwrap_or_else(Instant::now)) } else { None };
+            let due = if only_frames { (last + FRAME).max(since.unwrap_or_else(Instant::now) + SETTLE) } else { Instant::now() };
+            // (A program's synchronized update not ended in time: given up, what it held drawn.)
+            let sync = view.sync_deadline().map(Instant::from_std);
             tokio::select! {
                 biased;
                 m = shell_rx.recv() => match m {
@@ -184,6 +175,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     // it; its answer comes back as a `library_content` (view.rs).)
                     // (A blob's bytes, by range, for a scope (`req`: blob.rs); else a library
                     // file's whole content.)
+                    // (A stream of ours (blob.rs: `forward`), asked by the shell relaying us, as it asks
+                    // a process: `req` "up:<id>", for its answer to go back to it as a process's.)
+                    Some(m) if m["type"] == "want" && m.get("blob").is_some() => {
+                        if let Some(tx) = &requests {
+                            let id = m["id"].as_str().map_or_else(|| m["id"].to_string(), str::to_owned);
+                            let _ = tx.send(json!({ "type": "blob_fetch", "to": SELF, "hash": m["blob"], "range": m["range"], "req": format!("up:{id}"), "relayed": true }));
+                        }
+                    }
                     Some(m) if m["type"] == "want" && m.get("req").is_some() => {
                         if let Some(tx) = &requests {
                             let _ = tx.send(json!({ "type": "blob_fetch", "to": SELF, "hash": m["hash"], "range": m["range"], "req": m["req"], "scope": m["scope"] }));
@@ -203,6 +202,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         if let Some(tx) = &requests { let _ = tx.send(json!({ "type": "shutdown", "to": SELF })); }
                     }
                 },
+                _ = tokio::time::sleep_until(sync.unwrap_or(due)), if sync.is_some() => view.expire_syncs(),
                 _ = tokio::time::sleep_until(due), if pending => {
                     for m in view.flush() {
                         let _ = out.send(m);

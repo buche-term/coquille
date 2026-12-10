@@ -8,6 +8,14 @@ version = "0.0.3"
 license = "MIT"
 repository = "https://github.com/buche-term/coquille"
 
+# Debug builds: optimized some (what a terminal's every frame goes through, its screen's
+# diff and JSON, is far too slow unoptimized), dependencies fully (built once).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 strip = true
 # Link-time optimization over the whole program, in a single codegen unit:

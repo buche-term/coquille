@@ -198,6 +198,39 @@ impl Screen {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    /// The mouse reporting the program asked for.
+    pub fn mouse_mode(&self) -> crate::keys::MouseMode {
+        let mode = self.term.mode();
+        let level = if mode.contains(TermMode::MOUSE_MOTION) {
+            3
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            2
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            1
+        } else {
+            0
+        };
+        crate::keys::MouseMode { level, sgr: mode.contains(TermMode::SGR_MOUSE), utf8: mode.contains(TermMode::UTF8_MOUSE) }
+    }
+
+    /// When the synchronized update (DEC mode 2026) the program is in, if it's in one, is to be
+    /// given up: vte holds what comes until it ends, or until then.
+    pub fn sync_deadline(&self) -> Option<std::time::Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// The synchronized update given up, if its time is past: what it held applied (true: there
+    /// is something new to draw).
+    pub fn expire_sync(&mut self) -> bool {
+        match self.sync_deadline() {
+            Some(t) if t <= std::time::Instant::now() => {
+                self.parser.stop_sync(&mut self.term);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Bytes from the PTY. Returns what the terminal answers, to write back to it.
     pub fn feed(&mut self, bytes: &[u8]) -> String {
         self.parser.advance(&mut self.term, bytes);

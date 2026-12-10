@@ -9,10 +9,14 @@
 //! is downloaded locally and streamed over ssh, so the remote needs no
 //! internet access.
 //!
-//! Under buche (cq's control channel on $BUCHE_CONTROL_FD), everything
-//! `+ssh` has to say (the prompt, the progress, errors) goes to a GUI cell,
-//! never to stdout/stderr, which belong to the remote session. Without a
-//! channel, it falls back to the terminal.
+//! Under buche (a channel on fd 3, $BUCHE_FD), everything `+ssh` has to say
+//! (the prompt, the progress, errors) is drawn in its command's cell, a
+//! confined component (`cq-install`) and its state, never on stdout/stderr,
+//! which belong to the remote session. It claims the channel only if it has
+//! something to show. It then execs stdembed (same pid), which carries the
+//! channel over to the remote cq: that one's ack, which stdembed rewrites to
+//! our pid, takes the claim over, and its state replaces the dialog's.
+//! Without a channel, it falls back to the terminal.
 
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -24,8 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio, exit};
 use std::time::{Duration, Instant};
 
-use coquille::channel::{control_fd, wait_fd, write_line};
-use coquille::protocol;
+use coquille::channel::{buche_fd, claim, wait_fd, write_line};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -173,22 +176,100 @@ fn target_for(os: &str, arch: &str) -> Option<&'static str> {
         .find(|t| t.strip_prefix(arch).is_some_and(for_host))
 }
 
-/// Where `+ssh` speaks: a GUI cell in buche (through the control channel),
-/// or the terminal when there is no channel.
-enum Ui {
-    Gui {
-        fd: RawFd,
-        open: Cell<bool>,
-    },
-    Tty {
-        last_label: RefCell<String>,
-        last_update: Cell<Option<Instant>>,
-    },
+/// Where `+ssh` speaks: its command's cell in buche (through the channel,
+/// `gui`), or the terminal when there is no channel.
+struct Ui {
+    gui: Option<Gui>,
+    /// The stage last shown, and when (to throttle progress).
+    last_label: RefCell<String>,
+    last_update: Cell<Option<Instant>>,
 }
 
-/// The address of `+ssh`'s cell, where it prompts and shows progress.
-const DIALOG: [&str; 2] = ["$proc", "install"];
-const DIALOG_HTML: &str = include_str!("../../resources/ssh-install.html");
+struct Gui {
+    fd: RawFd,
+    /// Whether we claimed the channel (and sent our component) yet.
+    open: Cell<bool>,
+    /// The dialog's node, as last sent (see COMPONENT).
+    state: RefCell<Value>,
+}
+
+/// The dialog's component. Its node: `phase` ("prompt", "progress" or
+/// "message"); for the prompt, `host`, `version`, `target`; for the
+/// progress, `label`, `done`, `total` (bytes, if known); for a message,
+/// `title`, `detail`, `error`. The prompt's buttons send `{action:
+/// "install"}` or `{action: "cancel"}` (Install has the focus: Enter
+/// installs; Escape cancels).
+const COMPONENT_NAME: &str = "cq-install";
+const COMPONENT: &str = r#"{
+  render(n, ctx) {
+    const h = ctx.h;
+    const mb = (x) => (x / 1048576).toFixed(1);
+    if (n.phase === "message") {
+      return h("div", { class: n.error ? "cq-install message error" : "cq-install message" },
+        h("h1", null, n.title || ""),
+        n.detail ? h("pre", null, n.detail) : null);
+    }
+    if (n.phase === "progress") {
+      const known = n.total > 0 && n.done != null;
+      const pct = known ? Math.min(100, (100 * n.done) / n.total) : 0;
+      return h("div", { class: "cq-install" },
+        h("div", { class: "stage" },
+          h("span", { class: "label" }, n.label || ""),
+          h("span", { class: "amount" }, known ? `${mb(n.done)} / ${mb(n.total)} MB` : "")),
+        h("div", { class: known ? "bar" : "bar indeterminate" },
+          h("div", { class: "fill", style: known ? { width: `${pct}%` } : {} })));
+    }
+    const install = () => ctx.send({ action: "install" });
+    const cancel = () => ctx.send({ action: "cancel" });
+    const onKeyDown = ctx.on((e) => { if (e.key === "Escape") cancel(); }, { prevent: ["Escape"] });
+    return h("div", { class: "cq-install", onKeyDown },
+      h("h1", null, "cq is not installed on ", h("code", null, n.host || "")),
+      h("p", null, "Install coquille ", n.version || "", " (", h("code", null, n.target || ""), ") into ",
+        h("code", null, "~/.local/bin"), " on that host? The release is downloaded here and copied over ssh."),
+      h("ul", { class: "tools" }, ...["cq", "stdembed", "sel", "watch", "+ssh"].map((t) => h("li", { key: t }, t))),
+      h("div", { class: "buttons" },
+        h("button", { class: "primary", focus: 1, onClick: install }, "Install"),
+        h("button", { onClick: cancel }, "Cancel"),
+        h("span", { class: "hint" }, "Enter to install, Escape to cancel")));
+  },
+  style: `
+    .cq-install {
+      --muted: var(--bu-muted, color-mix(in srgb, currentColor 60%, transparent));
+      --line: var(--bu-border, color-mix(in srgb, currentColor 18%, transparent));
+      --accent: var(--bu-accent, #3b82f6);
+      --danger: var(--bu-err, #e5484d);
+      color: var(--bu-fg, CanvasText);
+      font-family: var(--bu-font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+      font-size: 13px; line-height: 1.45;
+      padding: 12px 14px; max-width: 640px;
+    }
+    h1 { font-size: 14px; font-weight: 600; margin: 0 0 4px; }
+    p { margin: 0 0 10px; color: var(--muted); }
+    code, pre { font-family: var(--bu-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
+    code { color: var(--bu-fg, CanvasText); }
+    .tools { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 12px; padding: 0; list-style: none; }
+    .tools li { border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; }
+    .buttons { display: flex; gap: 8px; align-items: center; }
+    button {
+      font: inherit; padding: 4px 14px; border-radius: 5px; cursor: pointer;
+      border: 1px solid var(--line); background: transparent; color: inherit;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: white; }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .hint { color: var(--muted); font-size: 12px; }
+    .stage { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+    .amount { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+    .fill { height: 100%; width: 0; background: var(--accent); transition: width 0.15s linear; }
+    .bar.indeterminate .fill { width: 30%; animation: cq-slide 1.1s ease-in-out infinite; }
+    @keyframes cq-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+    .message.error h1 { color: var(--danger); }
+    pre {
+      margin: 6px 0 0; padding: 8px 10px; border-radius: 5px; border: 1px solid var(--line);
+      white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto;
+    }
+  `
+}"#;
 
 const THROTTLE: Duration = Duration::from_millis(100);
 
@@ -217,73 +298,58 @@ fn mb(n: u64) -> f64 {
 
 impl Ui {
     fn new() -> Ui {
-        match control_fd() {
-            Some(fd) => Ui::Gui {
+        Ui {
+            gui: buche_fd().map(|fd| Gui {
                 fd,
                 open: Cell::new(false),
-            },
-            None => Ui::Tty {
-                last_label: RefCell::new(String::new()),
-                last_update: Cell::new(None),
-            },
+                state: RefCell::new(json!({ "$component": COMPONENT_NAME })),
+            }),
+            last_label: RefCell::new(String::new()),
+            last_update: Cell::new(None),
         }
     }
 
-    fn emit(&self, message: Value) {
-        if let Ui::Gui { fd, .. } = self {
-            write_line(*fd, &message.to_string());
+    /// Sets `fields` in the dialog's node and sends it (claiming the
+    /// channel and declaring the component first, the first time). The tab
+    /// says `label`.
+    fn show(&self, label: &str, fields: Value) {
+        let Some(gui) = &self.gui else { return };
+        if !gui.open.replace(true) {
+            // (We take the messages: the prompt's clicks.)
+            claim(Value::Null);
+            let components = json!({ "type": "components", "components": { COMPONENT_NAME: COMPONENT } });
+            write_line(gui.fd, &components.to_string());
         }
-    }
-
-    fn configure(&self, label: &str) {
-        self.emit(json!({
-            "type": "configure", "kind": "frame", "from": DIALOG, "to": protocol::TERM,
-            "label": label, "focus": true,
-        }));
-    }
-
-    /// Declares the cell and loads its page, the first time.
-    fn open(&self, label: &str) {
-        let Ui::Gui { open, .. } = self else { return };
-        if open.replace(true) {
-            return;
+        let mut state = gui.state.borrow_mut();
+        state["$tab"] = json!({ "label": label });
+        if let (Value::Object(state), Value::Object(fields)) = (&mut *state, fields) {
+            state.extend(fields);
         }
-        self.configure(label);
-        self.command(protocol::register_schemas(json!({
-            "cq-install:init": "(d) => cqInstall.init(d)",
-            "cq-install:progress": "(d) => cqInstall.progress(d)",
-            "cq-install:message": "(d) => cqInstall.message(d)",
-        })));
-        self.command(protocol::html(DIALOG_HTML));
+        write_line(gui.fd, &json!({ "type": "state", "state": &*state }).to_string());
     }
 
-    fn command(&self, message: Value) {
-        self.emit(protocol::send(DIALOG, message));
-    }
-
-    /// A `data` command, dispatched in the page on its `$schema` (see
-    /// register_schemas in `open`).
-    fn data(&self, data: Value) {
-        self.command(protocol::data(data));
+    /// The tab's label while the dialog is up.
+    fn label(host: &str) -> String {
+        format!("+ssh {host}")
     }
 
     /// Asks whether to install; true to go ahead.
     fn confirm(&self, host: &str, target: &str) -> bool {
-        let Ui::Gui { fd, .. } = self else {
+        let Some(gui) = &self.gui else {
             return confirm_tty(&format!(
                 "cq is not installed on {host}. Install coquille v{VERSION} ({target}) into ~/.local/bin there?"
             ));
         };
-        self.open(&format!("+ssh {host}"));
-        self.data(
-            json!({ "$schema": "cq-install:init", "host": host, "version": format!("v{VERSION}"), "target": target }),
+        self.show(
+            &Self::label(host),
+            json!({ "phase": "prompt", "host": host, "version": format!("v{VERSION}"), "target": target }),
         );
-        // Wait for a click (other messages, if any, are not ours).
-        while let Some(line) = read_line(*fd) {
+        // Wait for a click (other lines, buche's welcome say, are not ours).
+        while let Some(line) = read_line(gui.fd) {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if message["type"] != "data" {
+            if message["type"] != "message" {
                 continue;
             }
             match message["data"]["action"].as_str() {
@@ -296,77 +362,81 @@ impl Ui {
     }
 
     /// Shows a stage of the installation, with how far along it is, when
-    /// that is known.
+    /// that is known (at most ten updates a second, but for a new stage or
+    /// its end).
     fn progress(&self, label: &str, done: Option<u64>, total: Option<u64>) {
-        match self {
-            Ui::Gui { .. } => {
-                self.data(json!({ "$schema": "cq-install:progress", "label": label, "done": done, "total": total }))
+        let mut last = self.last_label.borrow_mut();
+        let finished = matches!((done, total), (Some(d), Some(t)) if d >= t);
+        let new_stage = *last != label;
+        if !new_stage && !finished && self.last_update.get().is_some_and(|t| t.elapsed() < THROTTLE) {
+            return;
+        }
+        self.last_update.set(Some(Instant::now()));
+        let first = last.is_empty();
+        *last = label.to_owned();
+        drop(last);
+        if let Some(gui) = &self.gui {
+            let host = gui.state.borrow()["host"].as_str().unwrap_or_default().to_owned();
+            self.show(
+                &Self::label(&host),
+                json!({ "phase": "progress", "label": label, "done": done, "total": total }),
+            );
+            return;
+        }
+        if new_stage && !first {
+            eprintln!();
+        }
+        match (done, total) {
+            (Some(d), Some(t)) if t > 0 => {
+                let width = 30;
+                let filled = ((d.min(t) * width) / t) as usize;
+                let bar = "#".repeat(filled) + &"-".repeat(width as usize - filled);
+                eprint!("\r+ssh: {label} [{bar}] {:.1}/{:.1} MB", mb(d), mb(t));
             }
-            Ui::Tty {
-                last_label,
-                last_update,
-            } => {
-                let mut last = last_label.borrow_mut();
-                let finished = matches!((done, total), (Some(d), Some(t)) if d >= t);
-                let new_stage = *last != label;
-                // At most ten updates a second, except to show a new stage or its end.
-                if !new_stage && !finished && last_update.get().is_some_and(|t| t.elapsed() < THROTTLE) {
-                    return;
+            _ => eprint!("\r+ssh: {label}"),
+        }
+        let _ = std::io::stderr().flush();
+    }
+
+    /// Ends the dialog, if any, with a note (`title`): the installation
+    /// done (to stay up until the remote cq draws over it), or cancelled.
+    fn finish(&self, title: &str) {
+        match &self.gui {
+            Some(gui) => {
+                if gui.open.get() {
+                    let host = gui.state.borrow()["host"].as_str().unwrap_or_default().to_owned();
+                    self.show(
+                        &Self::label(&host),
+                        json!({ "phase": "message", "title": title, "detail": "", "error": false }),
+                    );
                 }
-                last_update.set(Some(Instant::now()));
-                if new_stage && !last.is_empty() {
+            }
+            None => {
+                if !self.last_label.borrow().is_empty() {
                     eprintln!();
+                    self.last_label.borrow_mut().clear();
                 }
-                *last = label.to_owned();
-                match (done, total) {
-                    (Some(d), Some(t)) if t > 0 => {
-                        let width = 30;
-                        let filled = ((d.min(t) * width) / t) as usize;
-                        let bar = "#".repeat(filled) + &"-".repeat(width as usize - filled);
-                        eprint!("\r+ssh: {label} [{bar}] {:.1}/{:.1} MB", mb(d), mb(t));
-                    }
-                    _ => eprint!("\r+ssh: {label}"),
-                }
-                let _ = std::io::stderr().flush();
             }
         }
     }
 
-    /// Closes the cell, if any (it stays, finished, above the session).
-    fn finish(&self) {
-        match self {
-            Ui::Gui { open, .. } => {
-                if open.get() {
-                    self.emit(protocol::close(DIALOG, protocol::outcome(true, None)));
-                }
-            }
-            Ui::Tty { last_label, .. } => {
-                if !last_label.borrow().is_empty() {
-                    eprintln!();
-                    last_label.borrow_mut().clear();
-                }
-            }
-        }
-    }
-
-    /// Drops what the terminal still has to say about the cell (its resizes,
-    /// say) once it is closed, so that it does not go on to the remote cq,
-    /// which takes the channel over. Only the cell's messages come this way:
-    /// cq handles those for the process's own terminal itself. Waits until
-    /// the channel has been quiet for a moment (at most a second).
+    /// Drops what is still pending for us on the channel (buche's welcome,
+    /// a late click...) before stdembed takes it over and passes what comes
+    /// on to the remote cq. Waits until the channel has been quiet for a
+    /// moment (at most a second).
     fn drain(&self) {
-        let Ui::Gui { fd, open } = self else { return };
-        if !open.get() {
+        let Some(gui) = &self.gui else { return };
+        if !gui.open.get() {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
             let mut pfd = libc::pollfd {
-                fd: *fd,
+                fd: gui.fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            if unsafe { libc::poll(&mut pfd, 1, 150) } <= 0 || read_line(*fd).is_none() {
+            if unsafe { libc::poll(&mut pfd, 1, 150) } <= 0 || read_line(gui.fd).is_none() {
                 return;
             }
         }
@@ -375,18 +445,17 @@ impl Ui {
     /// Shows a final message (made to stay) and exits with `code`.
     fn message(&self, title: &str, detail: &str, code: i32) -> ! {
         let error = code != 0;
-        match self {
-            Ui::Gui { open, .. } => {
+        match &self.gui {
+            Some(_) => {
                 let label = if error { "+ssh: error" } else { "+ssh" };
-                if open.get() {
-                    self.configure(label);
-                } else {
-                    self.open(label);
-                }
-                self.data(json!({ "$schema": "cq-install:message", "title": title, "detail": detail, "error": error }));
+                // (Drawn as it is once we have ended: not veiled.)
+                self.show(
+                    label,
+                    json!({ "phase": "message", "title": title, "detail": detail, "error": error, "$statusAware": true }),
+                );
             }
-            Ui::Tty { .. } => {
-                self.finish();
+            None => {
+                self.finish("");
                 let text = if detail.is_empty() {
                     title.to_owned()
                 } else {
@@ -555,11 +624,11 @@ fn main() {
                 );
             };
             if !ui.confirm(&host, target) {
-                ui.finish();
+                ui.finish("Installation cancelled");
                 exit(1);
             }
             install(&ui, &host, target);
-            ui.finish();
+            ui.finish(&format!("Installed coquille v{VERSION} on {host}; starting cq there…"));
             ui.drain();
             RUN_LOCAL
         }

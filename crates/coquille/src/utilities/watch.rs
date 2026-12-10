@@ -1,6 +1,6 @@
 //! watch: run a command, and whenever the files it uses change, kill it and
-//! run it again, its cells reset (under buche: the `$stdout` and `$frame` its
-//! output went to start over, blank).
+//! run it again, its terminal cleared (under buche: its output starts over,
+//! blank).
 //!
 //!   watch python plot.py            # watches plot.py (the arguments that exist)
 //!   watch -f src -f data make demo  # watches src and data
@@ -18,11 +18,13 @@
 //! or not anything changed. With --restart (so with --every too) it needs no
 //! files to watch; give some with -f to have both.
 //!
-//! Its cells are reset just before it starts again: until then, they show
-//! how its last run ended.
+//! Under buche, its terminal is cleared (screen and scrollback) just before it
+//! starts again: until then, it shows how its last run ended.
 //!
-//! The command shares our fds 3, 4 and our control channel (buche's
-//! channels): to buche, it speaks as us.
+//! The command shares our fd 3 (buche's channel, $BUCHE_FD), which we never
+//! claim ourselves: each run claims it anew if it speaks there (buche takes a
+//! new claimant once the previous one is dead). A UI state a run drew stays
+//! until another run sends one: a run that draws none leaves the last one up.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -31,8 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use coquille::channel::{control_fd, write_line};
-use coquille::protocol;
+use coquille::channel::{buche_fd, write_all};
 use notify::{EventKind, RecursiveMode, Watcher};
 
 #[derive(Parser)]
@@ -90,12 +91,12 @@ fn seconds(text: &str) -> Result<Duration, String> {
 /// How often to check whether the command is still running.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Start our cells over, blank: the `$stdout` and `$frame` the command's
-/// output went to (whichever exist; buche creates none). Not under buche (no
-/// control channel), there is nothing to reset.
+/// Clear the terminal the command writes to (our stdout), screen and
+/// scrollback, and home the cursor, for its next run to start blank. Only
+/// under buche (with a channel): elsewhere, the terminal is left alone.
 fn reset() {
-    if let Some(fd) = control_fd() {
-        write_line(fd, &protocol::reset(["$proc"]).to_string());
+    if buche_fd().is_some() {
+        write_all(1, b"\x1b[H\x1b[2J\x1b[3J");
     }
 }
 

@@ -1115,15 +1115,6 @@ pub fn load_config(cwd: &Path, env: &HashMap<String, String>) -> ResolvedConfig 
     config.trusted = problems.trusted.into_iter().collect();
     config.untrusted = problems.untrusted;
 
-    // cq is its own control command, whatever else the configuration lists:
-    // a shell started by this one — a nested prompt — is this one's kind and
-    // must be able to speak as such through it (its `clear` asks the
-    // terminal for `clearPrompt`, which only control commands may send: see
-    // process.rs). Its own file, taken as it runs it: the nested one is the
-    // same program, however often it has been rebuilt since.
-    if let Ok(exe) = std::env::current_exe() {
-        config.control_commands.push(ControlCommand { path: exe, hash: None });
-    }
     config
 }
 
@@ -1160,14 +1151,6 @@ mod tests {
             vec![("COLOR".to_owned(), "${HOSTNAME|hue}".to_owned())]
         );
         assert_eq!(config.prompt.parts.len(), 4);
-        // cq is its own control command (see load_config).
-        let exe = std::env::current_exe().unwrap();
-        assert!(
-            config
-                .control_commands
-                .iter()
-                .any(|c| c.path == exe && c.hash.is_none())
-        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

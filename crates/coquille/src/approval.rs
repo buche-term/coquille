@@ -1,23 +1,18 @@
-//! Control commands: the programs allowed to address the shell (["$shell"]):
-//! to submit commands, change the prompt, start daemons... — and to ask the
-//! terminal for an interface action (the driver's `buche_action`, see the
-//! gate in process.rs). Any other process may only switch its own stdout's
-//! mode (see OPEN_TO_ALL).
+//! Control commands: the programs allowed to address the shell (["$shell"], on
+//! their channel: see router.rs): to submit commands, change the prompt, start
+//! daemons... Any other process may not.
 //!
 //! They are listed in the global configuration (`control-commands`: see
 //! config.rs), as {path, hash}: the file's full path, or a bare name (no
 //! slash) to find in PATH each time it runs — so which file it is depends on
 //! PATH — and the SHA-256 of the file, or null to take it whatever it holds
-//! (a program of one's own, often changed). cq itself always joins the list,
-//! whatever the configuration holds (see config.rs): a shell started by this
-//! one is its own kind, and speaks to the terminal as such through it.
+//! (a program of one's own, often changed).
 //! A process gets the privilege when this shell starts it from a listed file
 //! (resolved as execvp would, symlinks followed) whose content matches: the
 //! shell then runs that very file (by its real path), and the privilege is
 //! that process's alone: what it starts gets none, unless it hands its own
-//! channel (fd 5) on — whatever speaks on it speaks as it — so a control
-//! command that runs other programs must not relay their messages to
-//! ["$shell"].
+//! channel (fd 3) on — whatever speaks on it speaks as it — so a control
+//! command that runs other programs must not let them speak on it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -47,9 +42,6 @@ impl ControlCommand {
         found.and_then(|f| std::fs::canonicalize(f).ok())
     }
 }
-
-/// The messages to ["$shell"] any process may send: those about itself.
-pub const OPEN_TO_ALL: &[&str] = &["stdout_mode"];
 
 /// Whether a SHA-256 is written as the configuration takes it.
 pub fn is_hash(x: &str) -> bool {

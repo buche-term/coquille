@@ -30,13 +30,16 @@ use crate::history::{Direction, HistoryEntry, ShellHistory};
 use crate::library::{LIB_SALT_ENV, LibraryFiles};
 use crate::look::{command_verb, logo, parts_text, program_look, styled_all, terminal_decorations, with_program_look};
 use crate::message::{Message, from_at, from_len, kind, not_implemented, to_head};
-use crate::process::{Delegate, Delegations, Process, ProcessOptions, Redirect, address_key};
+use crate::process::{Process, ProcessOptions, Redirect};
 use crate::prompt::{prompt_context, prompt_marker, render_prompt};
 use crate::protocol::{self, SELF, process_addr, prompt_configure, view_addr};
-use crate::requests::{Answer, PendingRequest, REQUESTS_HTML, pending_summary, render_requests, requests_schemas};
-use crate::router::Router;
+use crate::requests::{
+    ANSWERED_SHOWN_MS, Answer, AnsweredRequest, Outcome, OutcomeKind, PendingRequest, pending_summary, reloaded,
+    render_requests, requests_components,
+};
+use crate::router::{Router, UI_VIEW};
 use crate::trust::{TrustedFile, trust, was_trusted};
-use crate::util::{address_of, cwd, merged, put_opt, relative, tildify, utf16_len, utf16_to_byte};
+use crate::util::{address_of, cwd, merged, put_opt, tildify, utf16_len, utf16_to_byte};
 use crate::words::word_before;
 
 /// How many runs are remembered, to be run again (see Shell::rerun).
@@ -46,8 +49,8 @@ const MAX_RUNS: usize = 1000;
 const STARTUP_SIZE_WAIT: Duration = Duration::from_millis(300);
 
 /// The views of a process that are the shell's (not its child's): its
-/// placeholder, terminal and frame.
-const PROCESS_VIEWS: &[&str] = &["?", "$stdout", "$frame", "$ui"];
+/// placeholder, terminal and ui (what it draws on its channel).
+const PROCESS_VIEWS: &[&str] = &["?", "$stdout", "$ui"];
 
 static ZONE_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(\S+)\s+").unwrap());
 
@@ -74,9 +77,6 @@ struct Run {
     /// colour of its program's cells (see with_program_look).
     stdout_look: RefCell<Value>,
     color: Option<String>,
-    /// The requests its process left to us (see Delegations), its reruns'
-    /// included: its cells outlive it.
-    delegations: Rc<RefCell<Delegations>>,
     /// Its processes (its stages'), until they have all ended.
     procs: RefCell<Vec<Rc<Process>>>,
     /// Its terminal's size, as the terminal last measured it (what a rerun starts with).
@@ -314,6 +314,10 @@ pub struct Shell {
     config_request: RefCell<Option<(String, Vec<FileChange>)>>,
     /// The requests view (see command_requests), if one is up: its process id.
     requests_view: RefCell<Option<String>>,
+    /// The requests answered in the requests view while it's up, and what came of them.
+    answered_requests: RefCell<Vec<AnsweredRequest>>,
+    /// Whether an answer from the requests view is being applied (see answer_requests_view).
+    answering: Cell<bool>,
     /// A version of the configuration files the user chose not to load.
     ignored_version: RefCell<Option<String>>,
     /// The untrusted contents the user chose not to trust (for now): see
@@ -362,6 +366,8 @@ impl Shell {
             config_snapshot: RefCell::default(),
             config_request: RefCell::default(),
             requests_view: RefCell::default(),
+            answered_requests: RefCell::default(),
+            answering: Cell::default(),
             ignored_version: RefCell::default(),
             ignored_trust: RefCell::default(),
             watch_task: RefCell::default(),
@@ -474,26 +480,22 @@ impl Shell {
                 return self.answer_requests_view(&msg);
             }
             // A request about the process itself: at its address, or one of
-            // its views (ours, see deliver), or one it left to us (see
-            // Delegations). Anything else under it is its own business,
-            // delivered as is (to a shell it is, say, which knows what its own
-            // cells are about).
+            // its views (ours, see deliver). Anything else under it is its own
+            // business, delivered as is (to a shell it is, say, which knows
+            // what its own cells are about).
             let own = rest.is_empty() || (rest.len() == 1 && PROCESS_VIEWS.contains(&rest[0].as_str()));
-            let delegated = !own && self.delegated(id, rest, kind(&msg));
-            if kind(&msg) == "rerun" && (own || delegated) {
+            if kind(&msg) == "rerun" && own {
                 let (shell, id) = (self.clone(), id.clone());
                 return self.spawn_task(async move { shell.rerun(id).await });
             }
-            if !delegated {
-                self.deliver(&msg, id, rest);
-            }
+            self.deliver(&msg, id, rest);
             return;
         }
         // Addressed to this shell itself. Some requests hold the input up
         // until they are done (`wait`: for --play scripts); the others run
         // as tasks, alongside what comes next.
         let holds_input = match kind(&msg) {
-            "wait" | "shutdown" | "stdout_mode" | "resize" => true,
+            "wait" | "shutdown" | "resize" => true,
             _ => BuiltinEvent::from_message(&msg).is_some_and(|event| event.holds_input()),
         };
         if holds_input {
@@ -521,14 +523,6 @@ impl Shell {
                 tokio::time::sleep(Duration::from_secs_f64(seconds.max(0.0))).await;
             }
             "shutdown" => self.handle_shutdown(),
-            "stdout_mode" => {
-                if let Some(id) = from_at(&msg, 2) {
-                    let proc = self.processes.borrow().get(id).cloned();
-                    if let Some(proc) = proc {
-                        proc.set_stdout_mode(msg.get("mode").unwrap_or(&Value::Null));
-                    }
-                }
-            }
             "configure" => self.handle_configure(&msg),
             "library_fetch" => self.handle_library_fetch(&msg).await,
             "blob_fetch" => self.handle_blob_fetch(&msg).await,
@@ -537,25 +531,11 @@ impl Shell {
         Ok(())
     }
 
-    /// Whether process `id` left requests of this `type` about its cell at
-    /// `rest` to us (see Delegations), even if it has ended since.
-    fn delegated(&self, id: &str, rest: &[String], request: &str) -> bool {
-        let Some(run) = self.runs.borrow().get(id).cloned() else {
-            return false;
-        };
-        let delegations = run.delegations.borrow();
-        match delegations.get(&address_key(rest)) {
-            Some(Delegate::All) => true,
-            Some(Delegate::Types(types)) => types.iter().any(|t| t == request),
-            None => false,
-        }
-    }
-
     /// Deliver a message to process `id` (at `rest` under it). A `signal` or
     /// `resize` for a direct child (no `rest`) is delivered at the OS level
     /// rather than forwarded, since a leaf process has no shell to interpret
     /// it. A `text` (terminal input) for a direct child likewise goes to its
-    /// stdin, not to its control channel.
+    /// stdin.
     fn deliver(self: &Rc<Self>, msg: &Message, id: &str, rest: &[String]) {
         if kind(msg) == "resize" && matches!(rest, [] | [_]) {
             self.measure(id, msg);
@@ -563,7 +543,7 @@ impl Shell {
         let Some(proc) = self.processes.borrow().get(id).cloned() else {
             return;
         };
-        // A view of the process (its placeholder, terminal or frame): ours,
+        // A view of the process (its placeholder, terminal or ui): ours,
         // not its child's. Its terminal input and resizes are the process's;
         // its signals mean nothing (the terminal signals the process itself
         // once its last view is closed).
@@ -588,9 +568,8 @@ impl Shell {
             // Resizing a leaf's PTY (TIOCSWINSZ) is what delivers SIGWINCH.
             "resize" if terminal => self.handle_resize(msg),
             "text" if terminal => proc.write_stdin(msg.get("text").and_then(Value::as_str).unwrap_or_default()),
-            _ => {
-                proc.write_control(&merged(msg.clone(), json!({ "to": relative(rest) })));
-            }
+            // (What is for something the process draws comes on its channel: its `$ui`, above.)
+            _ => {}
         }
     }
 
@@ -627,7 +606,10 @@ impl Shell {
             protocol::to_term("blob_content", SELF, out)
         };
         let blobs = &self.libraries.blobs;
-        match blobs.fetch(&hash, start, end, scope).await {
+        // (For the shell relaying us: it checks who may have them.)
+        let relayed = msg.get("relayed").and_then(Value::as_bool).unwrap_or(false);
+        let fetched = if relayed { blobs.fetch_relayed(&hash, start, end).await } else { blobs.fetch(&hash, start, end, scope).await };
+        match fetched {
             Ok(Fetched::Data { offset, data, size, mimetype }) => {
                 self.emit(answer(Blobs::answer_fields(offset, &data, Some(size), mimetype.as_deref())));
             }
@@ -668,7 +650,7 @@ impl Shell {
         let message = protocol::to_shell(event);
         for daemon in self.daemons.borrow().values() {
             if let Some(proc) = &*daemon.proc.borrow() {
-                proc.write_control(&message);
+                proc.tell(&message);
             }
         }
     }
@@ -733,17 +715,21 @@ impl Shell {
     /// (Re)load the configuration for the working directory and apply it.
     /// Its problems are sent as `error` messages: whatever happens, the shell
     /// keeps running, with what could be loaded.
-    fn apply_config(self: &Rc<Self>) {
+    /// How many problems it had.
+    fn apply_config(self: &Rc<Self>) -> usize {
         // Whatever is loaded now, a pending question about other files is moot.
         self.withdraw_config_request();
         let trust_before = self.trust_request_id();
-        for error in self.apply_config_unchecked() {
+        let errors = self.apply_config_unchecked();
+        let count = errors.len();
+        for error in errors {
             self.emit(config_error(error));
         }
         // (What the trust request asks about may have changed with the files.)
         if self.trust_request_id() != trust_before {
             self.requests_changed();
         }
+        count
     }
 
     fn apply_config_unchecked(self: &Rc<Self>) -> Vec<ConfigError> {
@@ -979,10 +965,24 @@ impl Shell {
         let Some(view) = self.requests_view.borrow().clone() else {
             return;
         };
-        if requests.is_empty() {
+        if self.answering.get() {
+            return;
+        }
+        let answered = self.answered_requests.borrow().clone();
+        if requests.is_empty() && answered.is_empty() {
             return self.close_requests_view();
         }
-        self.emit(protocol::send(view_addr(&view, "$frame"), render_requests(&requests)));
+        self.emit(protocol::send(view_addr(&view, UI_VIEW), render_requests(&requests, &answered)));
+        // (Nothing left to answer: what was done shows a moment, then the view goes.)
+        if requests.is_empty() {
+            let shell = self.clone();
+            spawn_local(async move {
+                tokio::time::sleep(Duration::from_millis(ANSWERED_SHOWN_MS)).await;
+                if shell.requests_view.borrow().as_ref() == Some(&view) && shell.pending_requests().is_empty() {
+                    shell.close_requests_view();
+                }
+            });
+        }
     }
 
     /// The `requests` builtin (Alt+a, or a click on the pending notice in the
@@ -994,6 +994,7 @@ impl Shell {
         self.close_requests_view();
         let id = self.generate_process_id();
         *self.requests_view.borrow_mut() = Some(id.clone());
+        self.answered_requests.borrow_mut().clear();
         let addr = process_addr(&id);
         let mut configure = protocol::configure(
             &addr[..],
@@ -1007,11 +1008,10 @@ impl Shell {
         obj.insert("icon".into(), logo());
         put_opt(obj, "color", self.prompt_color.borrow().clone());
         self.emit(configure);
-        let frame = view_addr(&id, "$frame");
-        self.emit(protocol::configure(&frame[..], json!({ "kind": "frame" })));
-        self.emit(protocol::send(&frame[..], requests_schemas()));
-        self.emit(protocol::send(&frame[..], protocol::html(REQUESTS_HTML)));
-        self.emit(protocol::send(&frame[..], render_requests(&self.pending_requests())));
+        // (Drawn by a component of the shell's own, in the cell's `$ui`, as a process's view is.)
+        let ui = view_addr(&id, UI_VIEW);
+        self.emit(protocol::send(&ui[..], requests_components()));
+        self.emit(protocol::send(&ui[..], render_requests(&self.pending_requests(), &[])));
     }
 
     /// Close the requests view, if it is up (it is ephemeral: it goes).
@@ -1019,17 +1019,18 @@ impl Shell {
         let Some(view) = self.requests_view.borrow_mut().take() else {
             return;
         };
+        self.answered_requests.borrow_mut().clear();
         self.emit(close_message(&process_addr(&view), true, Some(0)));
     }
 
-    /// The requests view said something: an answer to a request (`data`:
-    /// `{request, answer}`), or that the user is done with it (`data`:
-    /// `{dismiss: true}` on Escape, or a `signal`: its cell was closed).
+    /// The requests view said something: an answer to a request (a `commit` of its `$ui`, its
+    /// message `{request, answer}`), or that the user is done with it (`{dismiss: true}` on
+    /// Escape, or a `signal`: its cell was closed).
     fn answer_requests_view(self: &Rc<Self>, msg: &Message) {
         match kind(msg) {
             "signal" => self.close_requests_view(),
-            "data" => {
-                let data = msg.get("data").unwrap_or(&Value::Null);
+            "commit" => {
+                let data = msg.get("message").unwrap_or(&Value::Null);
                 if data.get("dismiss") == Some(&Value::Bool(true)) {
                     return self.close_requests_view();
                 }
@@ -1041,26 +1042,35 @@ impl Shell {
                 let request = data.get("request").map_or(String::new(), |r| {
                     r.as_str().map_or_else(|| r.to_string(), str::to_owned)
                 });
-                self.answer_request(&request, answer);
+                // (What was asked, and what came of the answer, stay in the view: shown done.)
+                let asked = self.pending_requests().into_iter().find(|r| r.id == request);
+                // (The view left alone while the answer is applied (it would close, nothing left
+                // pending), then drawn with what came of it.)
+                self.answering.set(true);
+                let outcome = self.answer_request(&request, answer);
+                self.answering.set(false);
+                if let (Some(asked), Some(outcome)) = (asked, outcome) {
+                    self.answered_requests.borrow_mut().push(AnsweredRequest { request: asked, outcome });
+                }
+                self.requests_changed();
             }
             _ => {}
         }
     }
 
-    /// Answer a pending request (a stale one, no longer pending, is dropped).
-    fn answer_request(self: &Rc<Self>, id: &str, answer: Answer) {
+    /// Answer a pending request (a stale one, no longer pending, is dropped): what came of it.
+    fn answer_request(self: &Rc<Self>, id: &str, answer: Answer) -> Option<Outcome> {
         if id.starts_with("trust:") {
             return self.answer_trust_request(id, answer);
         }
-        let Some((version, changes)) = self.config_request.borrow().clone() else {
-            return;
-        };
+        let (version, changes) = self.config_request.borrow().clone()?;
         if id != format!("config:{version}") {
-            return;
+            return None;
         }
         if answer == Answer::Ignore {
             *self.ignored_version.borrow_mut() = Some(version);
-            return self.withdraw_config_request();
+            self.withdraw_config_request();
+            return Some(Outcome::new(OutcomeKind::Ignored, "Ignored: this version won't be asked about again"));
         }
         // A reload only happens if the files are still in that version; if
         // they changed since, the next check asks again.
@@ -1072,7 +1082,7 @@ impl Shell {
             .collect();
         let current = snapshot(&files);
         if current.version != version {
-            return;
+            return Some(Outcome::new(OutcomeKind::Failed, "Not reloaded: the files changed again since (asked anew)"));
         }
         // Reloading accepts the changes: the trusted files changed are
         // trusted with what they hold now (the content the request was about).
@@ -1094,31 +1104,37 @@ impl Shell {
                 &anyhow!(err).context("could not record the trusted files"),
             ));
         }
-        self.apply_config();
+        let problems = self.apply_config();
         self.prompt_configure_full();
+        Some(reloaded(problems, "Reloaded"))
     }
 
     /// Answer the trust request: trust the files with the very contents it
     /// asked about (changed since, they are asked about again), and load
     /// them; or leave them out, and stop asking about these contents.
-    fn answer_trust_request(self: &Rc<Self>, id: &str, answer: Answer) {
+    fn answer_trust_request(self: &Rc<Self>, id: &str, answer: Answer) -> Option<Outcome> {
         if Some(id) != self.trust_request_id().as_deref() {
-            return;
+            return None;
         }
         let untrusted = self.visible_untrusted();
         if answer == Answer::Ignore {
             self.ignored_trust
                 .borrow_mut()
                 .extend(untrusted.iter().map(TrustedFile::key));
-            return self.requests_changed();
+            self.requests_changed();
+            return Some(Outcome::new(OutcomeKind::Ignored, "Ignored: left out (it won't be asked about again unless it changes)"));
         }
-        if let Err(err) = trust(&untrusted) {
-            self.emit(protocol::error(
-                &anyhow!(err).context("could not record the trusted files"),
-            ));
-        }
-        self.apply_config();
+        let failed = trust(&untrusted).err().map(|err| {
+            let text = format!("Not trusted: {err}");
+            self.emit(protocol::error(&anyhow!(err).context("could not record the trusted files")));
+            text
+        });
+        let problems = self.apply_config();
         self.prompt_configure_full();
+        Some(match failed {
+            Some(text) => Outcome::new(OutcomeKind::Failed, text),
+            None => reloaded(problems, "Trusted and loaded"),
+        })
     }
 
     // Builtin requests
@@ -1166,20 +1182,13 @@ impl Shell {
         Ok(())
     }
 
-    /// `clear`: have the terminal clear this prompt's finished cells —
-    /// `clearPrompt`, one of the interface's own actions, run by its driver's
-    /// `buche_action` (see buche's src/driver-exchange/_buche_action.ts) on
-    /// the entry we show: our prompt. Under an enclosing shell, the message
-    /// bubbles up through it with our address qualified — it lands on our
-    /// prompt there too, and only control commands may send it (see
-    /// process.rs): which this shell always is for a nested `cq` (see
-    /// config.rs).
+    /// `clear`: this prompt's stream loses its finished cells (see View::clear).
     fn handle_clear(self: &Rc<Self>) {
-        let ask = protocol::buche_action(SELF, json!({ "id": "clearPrompt" }));
+        let ask = protocol::clear_prompt();
         // Run as a builtin, this goes out after our own cell has closed
         // (the task is only polled once run_builtin_cell is done): a
-        // finished cell by then, `clearPrompt` clears it with the rest of
-        // the stream, leaving nothing of `clear` itself in it.
+        // finished cell by then, it goes with the rest of the stream,
+        // leaving nothing of `clear` itself in it.
         let shell = self.clone();
         spawn_local(async move { shell.emit(ask) });
     }
@@ -1410,7 +1419,7 @@ impl Shell {
     /// The graceful-close drain (see command_close): while closing, coquille
     /// keeps forwarding for the processes it started; the one whose exit
     /// empties the set ends the input loop, so the shell finishes and
-    /// coquille exits (the terminal sees the driver process close).
+    /// coquille exits (buche sees its channel close).
     fn finish_if_drained(&self) {
         if self.closing.get() && self.processes.borrow().is_empty() {
             self.shutdown.set(true);
@@ -1620,7 +1629,6 @@ impl Shell {
             redirects: vec![],
             libraries: Some(self.libraries.clone()),
             parent_salt: self.original_env.get(LIB_SALT_ENV).cloned(),
-            delegations: None,
             privileged: false,
             refusal: "not a control command".into(),
             upstream: None,
@@ -1754,7 +1762,6 @@ impl Shell {
                 .and_then(|d| d.get("color"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            delegations: Rc::default(),
             procs: RefCell::default(),
             size: Cell::new(None),
         })
@@ -1789,8 +1796,8 @@ impl Shell {
             while let Some(event) = events.recv().await {
                 // Only the source process's own primary streams feed the
                 // pipe; messages forwarded up from its children are not. Its
-                // own output is sent from ["$proc", "cq", <id>, "$stdout" |
-                // "$frame"] (4 long) and its own close from ["$proc", "cq",
+                // own output is sent from ["$proc", "cq", <id>, "$stdout"]
+                // (4 long) and its own close from ["$proc", "cq",
                 // <id>] (3 long).
                 let view = if from_len(&event) == Some(4) {
                     from_at(&event, 3)
@@ -1897,7 +1904,6 @@ impl Shell {
             let approval = approve(&stage.cmd, &path, &run.cwd, &control_commands);
             options.privileged = approval.privileged;
             options.refusal = approval.refusal;
-            options.delegations = Some(run.delegations.clone());
             approval.cmd
         })?;
         *run.procs.borrow_mut() = procs.clone();
