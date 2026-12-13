@@ -446,6 +446,11 @@ impl Screen {
             for line in &lines[overlap..] {
                 ops.push(json!({ "op": "add", "path": "/lines/-", "value": line }));
             }
+            // (Fewer lines than kept: the screen shrank with nothing going into the history (the
+            // alternate screen has none); the old ones past the end go.)
+            for _ in overlap..self.keys.len().saturating_sub(k) {
+                ops.push(json!({ "op": "remove", "path": format!("/lines/{overlap}") }));
+            }
             // (Most of it changed: send it whole.)
             if ops.len() > 8.max(keys.len() / 2) {
                 patch.push(json!({ "op": "replace", "path": "/lines", "value": lines }));
@@ -526,6 +531,54 @@ mod tests {
     fn answers_color_queries() {
         let mut s = Screen::new(20, 5);
         assert_eq!(s.feed(b"\x1b]11;?\x1b\\"), "\x1b]11;rgb:1515/1717/1b1b\x1b\\");
+    }
+
+    /// `lines` as the frames' patches leave them (as the page applies them).
+    fn apply(lines: &mut Vec<Value>, patch: &[Value]) {
+        for op in patch {
+            let path = op["path"].as_str().unwrap();
+            match (op["op"].as_str().unwrap(), path) {
+                ("replace", "/lines") => *lines = op["value"].as_array().unwrap().clone(),
+                ("add", "/lines/-") => lines.push(op["value"].clone()),
+                (o, p) if p.starts_with("/lines/") => {
+                    let i: usize = p["/lines/".len()..].parse().unwrap();
+                    match o {
+                        "remove" => drop(lines.remove(i)),
+                        "replace" => lines[i] = op["value"].clone(),
+                        _ => panic!("{op}"),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn shrinking_the_alternate_screen_drops_its_last_lines() {
+        // (A full-screen program redrawing at each size, its last line a status line: a row
+        // less at a time, there's never a stale copy of it past the end.)
+        let mut s = Screen::new(20, 30);
+        let draw = |rows: usize| {
+            let mut b = String::from("\x1b[2J\x1b[H");
+            for i in 0..rows - 1 {
+                b.push_str(&format!("line {i}\r\n"));
+            }
+            b.push_str("status");
+            b
+        };
+        s.feed(b"\x1b[?1049h");
+        s.feed(draw(30).as_bytes());
+        let mut lines = Vec::new();
+        apply(&mut lines, &s.frame());
+        for rows in [29u16, 28, 29, 27] {
+            s.resize(20, rows);
+            s.feed(draw(rows as usize).as_bytes());
+            apply(&mut lines, &s.frame());
+            let texts: Vec<String> = lines.iter().map(text).collect();
+            assert_eq!(texts.len(), rows as usize, "{texts:?}");
+            assert_eq!(texts.iter().filter(|t| *t == "status").count(), 1, "{texts:?}");
+            assert_eq!(texts.last().unwrap(), "status");
+        }
     }
 
     #[test]
