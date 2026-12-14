@@ -86,6 +86,9 @@ pub struct View {
     /// What processes' views say of their state (`policy`: searched fields, streams, retention),
     /// by process: told to buche as the shell's own, under where each one's view is.
     policies: HashMap<String, Value>,
+    /// The prompt's inherited bindings (`inherit: true`): every command's cell has them too, for
+    /// the keys pressed in it (see buche's `buche:entry`), which come back with an `anchor`.
+    inherited: Map<String, Value>,
 }
 
 /// The suffix of a command's output tab (see the module's doc).
@@ -202,6 +205,7 @@ impl View {
             relayed: HashSet::new(),
             hidden: HashSet::new(),
             policies: HashMap::new(),
+            inherited: Map::new(),
         }
     }
 
@@ -253,18 +257,64 @@ impl View {
                 tab[key] = v.clone();
             }
         }
+        // (Relative to the prompt, or to the cell an inherited binding fired in: its `anchor`.)
+        let anchor = self.anchor_cell(&msg["anchor"]).unwrap_or_else(|| PROMPT_CELL.to_owned());
         let mut cell = json!({
             "$component": "buche:entry",
             "$id": id,
             "$tab": tab,
-            "$place": { "zone": zone, "anchor": PROMPT_CELL, "focus": !background && !inline },
+            "$place": { "zone": zone, "anchor": anchor, "focus": !background && !inline },
             "status": "running",
         });
         if !inline && !pop {
             cell["fill"] = json!(true);
         }
+        if !self.inherited.is_empty() {
+            cell["bindings"] = Value::Object(self.inherited.clone());
+        }
         self.set(&format!("/cells/{id}"), cell);
         format!("/cells/{id}")
+    }
+
+    /// The cell a shell address is of (`["$proc", "cq", id]`: an inherited binding's `anchor`),
+    /// if there is one.
+    fn anchor_cell(&self, anchor: &Value) -> Option<String> {
+        let a = anchor.as_array()?;
+        let id = match a.as_slice() {
+            [p, c, id] if *p == "$proc" && *c == "cq" => id.as_str()?,
+            _ => return None,
+        };
+        self.base(id).map(|_| id.to_owned())
+    }
+
+    /// The prompt's bindings changed: its inherited ones, in every command's cell.
+    fn inherit_bindings(&mut self, bindings: &Value) {
+        let inherited: Map<String, Value> = bindings
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, a)| a["inherit"] == true)
+            .map(|(k, a)| (k.clone(), a.clone()))
+            .collect();
+        if inherited == self.inherited {
+            return;
+        }
+        self.inherited = inherited;
+        let ids: Vec<String> = self.state["cells"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(id, c)| id.as_str() != PROMPT_CELL && c["$component"] == "buche:entry")
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let path = format!("/cells/{id}/bindings");
+            if self.inherited.is_empty() {
+                self.remove(&path);
+            } else {
+                self.set(&path, Value::Object(self.inherited.clone()));
+            }
+        }
     }
 
     /// Whether process `id`'s cell is in the prompt's stream.
@@ -315,6 +365,9 @@ impl View {
         });
         if main["fill"] == true {
             cell["fill"] = json!(true);
+        }
+        if let Some(b) = main.get("bindings") {
+            cell["bindings"] = b.clone();
         }
         self.remove(&path);
         self.set(&format!("/cells/{id}{OUT}"), cell);
@@ -738,6 +791,9 @@ impl View {
                 self.set(&format!("{PROMPT}/{key}"), v.clone());
             }
         }
+        if let Some(b) = msg.get("bindings") {
+            self.inherit_bindings(b);
+        }
         // (The keyboard back to it: a picker that ran in a pop, say.)
         if msg["focus"] == true {
             self.focus += 1;
@@ -1020,6 +1076,17 @@ impl View {
                     if let Some(v) = m.get(key) {
                         request.insert(key.into(), v.clone());
                     }
+                }
+                // (An inherited binding fired in a command's cell: what it runs goes relative to
+                // that cell (the shell's `anchor`, an address); the text isn't the prompt's.)
+                if let Some(cell) = m["anchor"].as_str().filter(|a| !a.is_empty()) {
+                    let id = owner(cell);
+                    if self.base(id).is_some() {
+                        request.insert("anchor".into(), json!(["$proc", "cq", id]));
+                        request.insert("focus".into(), json!(true));
+                    }
+                    self.requests.push(Value::Object(request));
+                    return;
                 }
                 // (The prompt's text is the user's: it is the shell's to keep in step.)
                 if let Some(text) = m.get("text")
@@ -1550,6 +1617,40 @@ mod tests {
         v.incoming(&[], &json!({ "carreau": "close", "cells": ["4"], "force": true }));
         let out = v.flush();
         assert!(out.iter().any(|m| m == &json!({ "type": "policy", "policy": {} })));
+    }
+
+    #[test]
+    fn inherited_bindings_go_in_command_cells_and_fire_relative_to_them() {
+        let mut v = View::new();
+        let bindings = json!({
+            "Enter": { "builtin": "submit" },
+            "Mod+KeyE": { "command": "edit", "inherit": true },
+        });
+        v.outgoing(&shell("configure", json!(["$proc", "cq"]), json!({ "kind": "prompt", "bindings": bindings })));
+        v.outgoing(&shell("configure", json!(["$proc", "cq", "2"]), json!({ "label": "ls", "submission": {} })));
+        let inherited = json!({ "Mod+KeyE": { "command": "edit", "inherit": true } });
+        assert_eq!(v.state()["cells"]["2"]["bindings"], inherited);
+        assert!(v.state()["cells"]["prompt"]["bindings"]["Enter"].is_object());
+        // Fired in the cell (its output tab's: its command's): a command anchored at it.
+        v.incoming(
+            &[],
+            &json!({ "prompt": "command", "action": { "command": "edit", "inherit": true }, "text": "", "anchor": "2.out" }),
+        );
+        let r = v.take_requests();
+        assert_eq!(r[0]["type"], "command");
+        assert_eq!(r[0]["anchor"], json!(["$proc", "cq", "2"]));
+        assert_eq!(v.state()["cells"]["prompt"]["text"], "");
+        // What it runs, declared with that anchor: relative to the cell.
+        v.outgoing(&shell(
+            "configure",
+            json!(["$proc", "cq", "3"]),
+            json!({ "label": "edit", "submission": {}, "anchor": ["$proc", "cq", "2"] }),
+        ));
+        assert_eq!(v.state()["cells"]["3"]["$place"]["anchor"], "2");
+        // No inherited bindings left: they go from the cells.
+        v.outgoing(&shell("configure", json!(["$proc", "cq"]), json!({ "kind": "prompt", "bindings": {} })));
+        assert!(v.state()["cells"]["2"].get("bindings").is_none());
+        assert!(v.state()["cells"]["3"].get("bindings").is_none());
     }
 
     #[test]
