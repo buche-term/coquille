@@ -331,7 +331,6 @@ impl Router {
             "nonce": nonce,
             "address": self.address(),
             "feedback": claimant.feedback && self.feedback.get(),
-            "front": Value::Null,
         }));
         *self.claimant.borrow_mut() = Some(claimant);
         // A new claimant starts from the upstream state as it is.
