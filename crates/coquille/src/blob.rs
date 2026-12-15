@@ -31,6 +31,15 @@
 //! "content", "encoding", "size", "mimetype"}` or an `error`. A blob is only served to the scope
 //! that referred to it (the ui of the process whose state did).
 //!
+//! A shell beyond a relay that gives it no salt (+ssh: stdembed, over ssh) takes it for buche: it
+//! resolves its blobs itself, and its state has its references in place of specs, which it
+//! serves. Asked for a reference we don't have for a scope under a process's ui (`<id>:ui/rest`,
+//! or `<id>:ui`), we pass the want on to that process, as buche made it, for the rest of the scope
+//! (its own, which it checks): `{"type": "want", "hash": ref, "range", "req": ours, "scope":
+//! rest}`. Its answer, `{"type": "blob", "req": ours, ...}`, goes back to buche as it is, under
+//! buche's request (`relaying`). References keep their kind (a stream's stays one: buche doesn't
+//! keep its bytes), and each shell on the way checks its own scopes.
+//!
 //! A stage of a pipeline may read its upstream's blobs too (a filter of a camera's frames): it
 //! asks on its channel as buche would, by reference, `{"type": "want", "blob": ref, "range":
 //! [start, end], "id"}`, and is answered as a stream's process answers, `{"type": "blob", "blob":
@@ -92,6 +101,10 @@ pub const SAMPLE: u64 = 64 << 10;
 /// A file, as it was declared.
 type FileKey = (PathBuf, u64, Option<SystemTime>);
 
+/// A want passed on to a process (see the header): the process, buche's request, and the
+/// reference.
+type Relay = (Weak<Router>, String, String);
+
 #[derive(Default)]
 pub struct Blobs {
     entries: RefCell<HashMap<String, Entry>>,
@@ -104,6 +117,10 @@ pub struct Blobs {
     pending: RefCell<HashMap<String, (String, Option<Asker>)>>,
     /// The last of the requests made for stages (`stage-<n>`).
     stage_reqs: std::cell::Cell<u64>,
+    /// Wants passed on to a process, by our request.
+    relays: RefCell<HashMap<String, Relay>>,
+    /// The last of the requests made for those (`relay-<n>`).
+    relay_reqs: std::cell::Cell<u64>,
 }
 
 /// A stage of a pipeline that asked for a stream's bytes (see the header): its router, and the
@@ -242,6 +259,11 @@ impl Blobs {
         entry.scopes.insert(scope.to_owned());
     }
 
+    /// Whether blob `reference` is ours, for `scope`.
+    pub fn has(&self, reference: &str, scope: &str) -> bool {
+        self.entries.borrow().get(reference).is_some_and(|e| e.scopes.contains(scope))
+    }
+
     /// Bytes `start..end` of blob `reference`, for `scope` (if it referred to it).
     pub async fn fetch(&self, reference: &str, start: u64, end: u64, scope: &str) -> anyhow::Result<Fetched> {
         self.fetch_for(reference, start, end, Some(scope)).await
@@ -282,6 +304,30 @@ impl Blobs {
                 Ok(Fetched::Stream { router, name })
             }
         }
+    }
+
+    /// A want of buche's (request `req`, for `reference`) passed on to `router`'s process, which
+    /// serves that reference itself (see the header): the request to make of it.
+    pub fn relaying(&self, router: &Rc<Router>, req: &str, reference: &str) -> String {
+        let n = self.relay_reqs.get() + 1;
+        self.relay_reqs.set(n);
+        let ours = format!("relay-{n}");
+        let mut relays = self.relays.borrow_mut();
+        // (Those of processes that have ended won't be answered.)
+        relays.retain(|_, (r, _, _)| r.strong_count() > 0);
+        relays.insert(ours.clone(), (Rc::downgrade(router), req.to_owned(), reference.to_owned()));
+        ours
+    }
+
+    /// `router`'s process answering a want passed on to it (our request `ours`): buche's request
+    /// and the reference, if it was one (and passed on to that process).
+    pub fn relay_answered(&self, ours: &str, router: &Rc<Router>) -> Option<(String, String)> {
+        let mut relays = self.relays.borrow_mut();
+        let (to, _, _) = relays.get(ours)?;
+        if !to.upgrade().is_some_and(|r| Rc::ptr_eq(&r, router)) {
+            return None;
+        }
+        relays.remove(ours).map(|(_, req, reference)| (req, reference))
     }
 
     /// A want a stream's process is to answer (request `req`, for `reference`).
@@ -459,6 +505,10 @@ mod tests {
         assert_eq!(again["$blob"], video);
         assert_eq!(state["video"]["size"], 10);
         assert_eq!(state["video"]["mimetype"], "video/webm");
+        // (Ours, for the scope that referred to it only.)
+        assert!(blobs.has(&video, "4:ui"));
+        assert!(!blobs.has(&video, "5:ui"));
+        assert!(!blobs.has(&format!("file-{}", "0".repeat(32)), "4:ui"));
         assert_eq!(state["list"][0]["$blob"], format!("sha256:{}", crate::util::sha256_hex(b"hi")));
         let live = state["live"]["$blob"].as_str().unwrap().to_owned();
         assert!(live.starts_with("stream-"));

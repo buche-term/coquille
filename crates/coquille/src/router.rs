@@ -14,16 +14,21 @@
 //! another claimant still runs is refused.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::time::Instant;
 
 use crate::fdio::Writer;
 use crate::process::{Control, Shared};
 use crate::protocol;
-use crate::util::merged;
+use crate::util::{merged, sha256_hex};
 
 /// The protocol version this router speaks.
 pub use crate::channel::PROTOCOL;
@@ -114,6 +119,94 @@ pub struct Router {
     /// whether one was (for `updates: "none"`).
     upstream_state: RefCell<Option<Value>>,
     delivered: Cell<bool>,
+    /// A library whose files by hash the process is asked for (and what it sends meanwhile
+    /// waits, in `run`).
+    relayed: RefCell<Option<Relayed>>,
+    /// The blob references in its states that aren't ours (blob.rs): its own, which it serves (a
+    /// shell beyond a relay that gave it no salt), and which buche's wants are passed on to it for.
+    foreign: RefCell<HashSet<String>>,
+}
+
+/// How long a process gets to send the files of a library it declared by hash.
+const WANT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The longest line taken while a library's files are awaited (a file, in base64, in one
+/// answer: see MAX_FILE_SIZE in library.rs).
+const MAX_ANSWER: usize = 96 << 20;
+
+/// A library a process declared with files by hash alone, `{hash, mimetype}`. A shell does so
+/// when no shell above gave it a salt, being their authority itself: one beyond a relay, as
+/// with +ssh (cq, through stdembed and ssh). We ask the process for each one as buche asks a
+/// shell, `{"type": "want", hash}`, and it answers as a shell answers buche, `{"type": "blob",
+/// hash, content, encoding} | {..., error}`. Once all have come, their hashes checked, the
+/// library is declared with them inline (library.rs: then they need no proof).
+///
+/// Not lazily, with this shell their authority, asking the process when buche asks: buche keeps
+/// content by hash for every scope, and a hash alone proves nothing (library.rs), so we vouch
+/// for one only once we have its content.
+struct Relayed {
+    /// The declaration, flat (`library_message`).
+    declaration: Value,
+    /// Who declared it (its errors are shown with it).
+    from: Value,
+    /// The hashes not come yet.
+    missing: HashSet<String>,
+    /// The contents come, by hash.
+    got: HashMap<String, Vec<u8>>,
+    deadline: Instant,
+}
+
+impl Relayed {
+    /// The (first) path of the library that has content `hash`, for errors.
+    fn path_of(&self, hash: &str) -> String {
+        let files = self.declaration.get("files").and_then(Value::as_object);
+        let path = files.and_then(|f| f.iter().find(|(_, e)| e.get("hash").and_then(Value::as_str) == Some(hash)));
+        path.map_or_else(|| hash.to_owned(), |(p, _)| p.clone())
+    }
+
+    /// The declaration, with the files that were by hash inline.
+    fn inline(&self) -> Value {
+        let mut declaration = self.declaration.clone();
+        if let Some(files) = declaration.get_mut("files").and_then(Value::as_object_mut) {
+            for entry in files.values_mut() {
+                let Some(data) = only_hash(entry).and_then(|h| self.got.get(h)) else { continue };
+                let mimetype = entry.get("mimetype").cloned().unwrap_or(Value::Null);
+                *entry = json!({ "mimetype": mimetype, "content": BASE64.encode(data), "encoding": "base64" });
+            }
+        }
+        declaration
+    }
+}
+
+/// A library file's hash, if that's all it comes with (no `file` and proof, no `content`).
+fn only_hash(entry: &Value) -> Option<&str> {
+    if entry.get("content").is_some() || entry.get("file").is_some() {
+        return None;
+    }
+    entry.get("hash").and_then(Value::as_str)
+}
+
+/// The hashes of a declaration's files that come by hash alone (see `Relayed`), checked.
+fn by_hash(declaration: &Value) -> anyhow::Result<HashSet<String>> {
+    let id = declaration.get("id").and_then(Value::as_str).unwrap_or_default();
+    let mut hashes = HashSet::new();
+    for (path, entry) in declaration.get("files").and_then(Value::as_object).into_iter().flatten() {
+        let Some(hash) = only_hash(entry) else { continue };
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            anyhow::bail!("library {id}: {path}: `hash` must be a SHA-256, in lowercase hex");
+        }
+        hashes.insert(hash.to_owned());
+    }
+    Ok(hashes)
+}
+
+/// A process's answer for a library file it was asked for by hash (see `Relayed`), not a
+/// stream's answer (which has an `id`) or a blob's passed on to it (a `req`: blob.rs).
+fn is_library_answer(message: &Value) -> bool {
+    kind_of(message) == "blob"
+        && message.get("hash").is_some_and(Value::is_string)
+        && message.get("id").is_none()
+        && message.get("req").is_none()
 }
 
 fn alive(pid: i32) -> bool {
@@ -139,6 +232,20 @@ fn has_blob(v: &Value) -> bool {
     }
 }
 
+/// The blob references in `v`: its `$blob`s that are strings (resolved already).
+fn blob_refs<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::String(r)) = m.get("$blob") {
+                out.push(r);
+            }
+            m.values().for_each(|c| blob_refs(c, out));
+        }
+        Value::Array(a) => a.iter().for_each(|c| blob_refs(c, out)),
+        _ => {}
+    }
+}
+
 fn kind_of(message: &Value) -> &str {
     message.get("type").and_then(Value::as_str).unwrap_or_default()
 }
@@ -158,6 +265,8 @@ impl Router {
             inbox: RefCell::new(Vec::new()),
             upstream_state: RefCell::new(None),
             delivered: Cell::new(false),
+            relayed: RefCell::new(None),
+            foreign: RefCell::default(),
         })
     }
 
@@ -227,19 +336,55 @@ impl Router {
         self.shared.send_to(UI_VIEW, "ui", message);
     }
 
-    /// Read the channel until its end, handling each line in order.
+    /// Read the channel until its end, handling each line in order. While a library's files
+    /// are awaited (see `Relayed`), only their answers are taken; the other lines wait, and
+    /// are taken in order after.
     pub async fn run(self: Rc<Self>, input: impl AsyncRead + Unpin) {
         let mut reader = BufReader::new(input);
         let mut line = Vec::new();
+        let mut held: VecDeque<Vec<u8>> = VecDeque::new();
         loop {
-            line.clear();
-            match (&mut reader)
-                .take(MAX_LINE as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .await
+            let deadline = self.relayed.borrow().as_ref().map(|r| r.deadline);
+            if deadline.is_none()
+                && let Some(next) = held.pop_front()
             {
+                self.on_line(&next).await;
+                continue;
+            }
+            let limit = if deadline.is_some() { MAX_ANSWER } else { MAX_LINE };
+            // (`line` keeps what a read cut short by the deadline had read.)
+            let mut bounded = (&mut reader).take(limit.saturating_sub(line.len()) as u64 + 1);
+            let read = bounded.read_until(b'\n', &mut line);
+            let result = match deadline {
+                Some(at) => match tokio::time::timeout_at(at, read).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.relayed_failed("its files did not come in time".into());
+                        continue;
+                    }
+                },
+                None => read.await,
+            };
+            match result {
                 Ok(0) | Err(_) => break,
-                Ok(n) if n > MAX_LINE => {
+                Ok(_) if line.len() > limit => {
+                    let id = self.id().to_owned();
+                    self.error(format!(
+                        "Process {id}: a message on fd {CHANNEL_FD} is over {} MiB; the channel is closed",
+                        limit >> 20
+                    ));
+                    break;
+                }
+                Ok(_) => {}
+            }
+            let complete = std::mem::take(&mut line);
+            if deadline.is_none() {
+                self.on_line(&complete).await;
+                continue;
+            }
+            match serde_json::from_slice::<Value>(&complete) {
+                Ok(answer) if is_library_answer(&answer) => self.relayed_answer(&answer).await,
+                _ if complete.len() > MAX_LINE => {
                     let id = self.id().to_owned();
                     self.error(format!(
                         "Process {id}: a message on fd {CHANNEL_FD} is over {} MiB; the channel is closed",
@@ -247,8 +392,16 @@ impl Router {
                     ));
                     break;
                 }
-                Ok(_) => self.on_line(&line).await,
+                _ => held.push_back(complete),
             }
+        }
+        // What was held is taken all the same (a library still awaited won't come now).
+        loop {
+            if self.relayed.borrow().is_some() {
+                self.relayed_failed("the channel closed before its files came".into());
+            }
+            let Some(next) = held.pop_front() else { break };
+            self.on_line(&next).await;
         }
         // Nobody holds the channel any more: no more data downstream, no
         // more feedback upstream.
@@ -259,6 +412,55 @@ impl Router {
             up.on_downstream(json!({ "type": "close", "stream": "feedback", "from": self.address() }));
         }
         self.inbox.borrow_mut().clear();
+    }
+
+    /// A file of the library awaited (see `Relayed`): its content kept if it has its hash; the
+    /// library declared once all have come.
+    async fn relayed_answer(self: &Rc<Self>, answer: &Value) {
+        let hash = answer.get("hash").and_then(Value::as_str).unwrap_or_default();
+        let complete = (|| -> anyhow::Result<bool> {
+            let mut relayed = self.relayed.borrow_mut();
+            let Some(r) = relayed.as_mut() else { return Ok(false) };
+            // (Not one of ours, or one already come: nothing to do with it.)
+            if !r.missing.remove(hash) {
+                return Ok(false);
+            }
+            let path = r.path_of(hash);
+            if let Some(err) = answer.get("error") {
+                let err = err.as_str().map_or_else(|| err.to_string(), str::to_owned);
+                anyhow::bail!("{path}: {err}");
+            }
+            let content = answer
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("{path}: an answer with no `content`"))?;
+            let data = match answer.get("encoding").and_then(Value::as_str).unwrap_or("utf-8") {
+                "base64" => BASE64.decode(content).map_err(|e| anyhow::anyhow!("{path}: {e}"))?,
+                "utf-8" => content.as_bytes().to_vec(),
+                other => anyhow::bail!("{path}: unknown encoding {other:?}"),
+            };
+            if sha256_hex(&data) != hash {
+                anyhow::bail!("{path}: its content isn't its hash");
+            }
+            r.got.insert(hash.to_owned(), data);
+            Ok(r.missing.is_empty())
+        })();
+        match complete {
+            Ok(false) => {}
+            Ok(true) => {
+                let Some(r) = self.relayed.take() else { return };
+                let declaration = r.inline();
+                self.control.declare_library(&declaration, r.from).await;
+            }
+            Err(err) => self.relayed_failed(format!("{err:#}")),
+        }
+    }
+
+    /// The library awaited won't be declared: why, with what declared it.
+    fn relayed_failed(&self, why: String) {
+        let Some(r) = self.relayed.take() else { return };
+        let id = r.declaration.get("id").and_then(Value::as_str).unwrap_or_default();
+        self.control.library_error(&anyhow::anyhow!("library {id}: {why}"), r.from);
     }
 
     async fn on_line(self: &Rc<Self>, line: &[u8]) {
@@ -355,10 +557,20 @@ impl Router {
     /// The `$blob` specs in a message's `key` (its state, its patch), resolved (blob.rs); false
     /// (and the process told why) if one can't be.
     async fn blobs_resolved(self: &Rc<Self>, message: &mut Value, key: &str) -> bool {
+        let drawn_by = self.drawn_by();
+        // (References already: ours for its ui (a stage passing on its upstream's), or its own.)
+        let mut refs = Vec::new();
+        blob_refs(&message[key], &mut refs);
+        if let (false, Some(blobs)) = (refs.is_empty(), self.control.blobs()) {
+            let scope = format!("{drawn_by}:ui"); // (as process.rs scopes them)
+            let mut foreign = self.foreign.borrow_mut();
+            for reference in refs.into_iter().filter(|r| !blobs.has(r, &scope)) {
+                foreign.insert(reference.to_owned());
+            }
+        }
         if !has_blob(&message[key]) {
             return true;
         }
-        let drawn_by = self.drawn_by();
         match self.control.resolve_blobs(&mut message[key], Rc::downgrade(self), &drawn_by).await {
             Ok(()) => true,
             Err(err) => {
@@ -404,6 +616,29 @@ impl Router {
             }
         } else {
             fields["error"] = json!("the process's answer has no `offset` and `content`");
+        }
+        self.shared.emit(protocol::to_term("blob_content", protocol::SELF, fields));
+    }
+
+    /// Whether `reference` is one the process serves itself (a reference in its states that
+    /// wasn't ours: blob.rs).
+    pub(crate) fn serves(&self, reference: &str) -> bool {
+        self.foreign.borrow().contains(reference)
+    }
+
+    /// The process answering a want of buche's passed on to it (blob.rs): on to buche, under
+    /// buche's request.
+    fn relayed_blob_answer(self: &Rc<Self>, message: &Value) {
+        let ours = message.get("req").map_or(String::new(), |r| r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+        let Some(blobs) = self.control.blobs() else { return };
+        let Some((req, reference)) = blobs.relay_answered(&ours, self) else {
+            return self.error(format!("Process {}: a `blob` answering no want of ours ({ours:?})", self.id()));
+        };
+        let mut fields = json!({ "req": req, "hash": reference });
+        for key in ["offset", "content", "encoding", "size", "mimetype", "error"] {
+            if let Some(v) = message.get(key) {
+                fields[key] = v.clone();
+            }
         }
         self.shared.emit(protocol::to_term("blob_content", protocol::SELF, fields));
     }
@@ -490,6 +725,8 @@ impl Router {
                     self.emit_down(message);
                 }
             }
+            // Bytes of a blob it serves itself, a want of buche's passed on to it (blob.rs).
+            "blob" if message.get("req").is_some() && message.get("id").is_none() => self.relayed_blob_answer(&message),
             // Bytes of a stream it holds, which it was asked for (blob.rs).
             "blob" => self.blob_answer(&message),
             // Bytes of a blob in its upstream's state, which it asks for (blob.rs).
@@ -505,8 +742,24 @@ impl Router {
             // stage this is (the proofs are this process's).
             "library" => match library_message(&message) {
                 Ok(declaration) => {
-                    let from = protocol::view_addr(&id, UI_VIEW);
-                    self.control.declare_library(&declaration, json!(from)).await;
+                    let from = json!(protocol::view_addr(&id, UI_VIEW));
+                    match by_hash(&declaration) {
+                        Ok(missing) if missing.is_empty() => self.control.declare_library(&declaration, from).await,
+                        // (Files by hash: asked for, the library declared once they have come.)
+                        Ok(missing) => {
+                            for hash in &missing {
+                                self.write(&json!({ "type": "want", "hash": hash }));
+                            }
+                            *self.relayed.borrow_mut() = Some(Relayed {
+                                declaration,
+                                from,
+                                missing,
+                                got: HashMap::new(),
+                                deadline: Instant::now() + WANT_TIMEOUT,
+                            });
+                        }
+                        Err(err) => self.control.library_error(&err, from),
+                    }
                 }
                 Err(err) => self.error(format!("Process {id}: {err}")),
             },
@@ -784,8 +1037,9 @@ fn remove(doc: &mut Value, path: &str) -> Result<Value, String> {
 }
 
 /// A process's `library` (its files: `{"$blob": {"file", "proof"} | {"content", "encoding"},
-/// "mimetype"}`, or the same flat, without `$blob`), its files made flat, as the shell declares
-/// them (see Control::declare_library).
+/// "mimetype"}`, or the same flat, without `$blob`; or `{"hash", "mimetype"}`, from a shell beyond
+/// a relay: see `Relayed`), its files made flat, as the shell declares them (see
+/// Control::declare_library).
 pub fn library_message(message: &Value) -> anyhow::Result<Value> {
     let files = message
         .get("files")
@@ -865,5 +1119,56 @@ mod tests {
         );
         let by_hash = json!({ "files": { "a": { "$blob": "sha256:00" } } });
         assert!(library_message(&by_hash).is_err());
+    }
+
+    #[test]
+    fn relayed_libraries() {
+        let data = b"p{}".to_vec();
+        let hash = sha256_hex(&data);
+        let declaration = json!({
+            "type": "library",
+            "id": "abcdefghijklmnop",
+            "files": {
+                "a.css": { "hash": hash, "mimetype": "text/css" },
+                "b.css": { "hash": hash, "mimetype": "text/css" },
+                "c.js": { "file": "/x/c.js", "proof": "00", "hash": "ignored", "mimetype": "text/javascript" },
+                "d.txt": { "content": "hi", "hash": "ignored", "mimetype": "text/plain" },
+            }
+        });
+        // Only the files by hash alone are asked for, each hash once.
+        assert_eq!(by_hash(&declaration).unwrap(), HashSet::from([hash.clone()]));
+        let bad = json!({ "id": "abcdefghijklmnop", "files": { "a": { "hash": "ABC", "mimetype": "text/css" } } });
+        assert!(by_hash(&bad).is_err());
+
+        let relayed = Relayed {
+            declaration: declaration.clone(),
+            from: Value::Null,
+            missing: HashSet::new(),
+            got: HashMap::from([(hash.clone(), data)]),
+            deadline: Instant::now(),
+        };
+        assert_eq!(relayed.path_of(&hash), "a.css");
+        let out = relayed.inline();
+        let inline = json!({ "mimetype": "text/css", "content": BASE64.encode(b"p{}"), "encoding": "base64" });
+        assert_eq!(out["files"]["a.css"], inline);
+        assert_eq!(out["files"]["b.css"], inline);
+        assert_eq!(out["files"]["c.js"], declaration["files"]["c.js"]);
+        assert_eq!(out["files"]["d.txt"], declaration["files"]["d.txt"]);
+
+        assert!(is_library_answer(&json!({ "type": "blob", "hash": hash, "content": "" })));
+        // (A stream's answer has an `id`.)
+        assert!(!is_library_answer(&json!({ "type": "blob", "blob": "stream-1", "hash": hash, "id": "x" })));
+        assert!(!is_library_answer(&json!({ "type": "state", "hash": hash })));
+        let state = json!({
+            "a": { "$blob": "file-1", "size": 3 },
+            "b": [{ "$blob": "stream-2" }, { "$blob": { "stream": "s" } }],
+            "c": { "$scope": "5:ui", "d": { "$blob": format!("sha256:{hash}") } },
+        });
+        let mut refs = Vec::new();
+        blob_refs(&state, &mut refs);
+        refs.sort();
+        assert_eq!(refs, ["file-1", &format!("sha256:{hash}"), "stream-2"]);
+        // (Nor is a blob's, passed on to it (blob.rs).)
+        assert!(!is_library_answer(&json!({ "type": "blob", "hash": hash, "req": "relay-1", "offset": 0, "content": "" })));
     }
 }

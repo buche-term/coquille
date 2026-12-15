@@ -24,6 +24,12 @@
 //! that hash (`library_content`). Under another shell (which gave this one a
 //! salt of its own), it proves the files to that shell in turn, which becomes
 //! the authority.
+//!
+//! A shell beyond a relay that gives it no salt (+ssh: stdembed, over ssh)
+//! takes it for buche, and declares its files by hash alone, `{"hash",
+//! "mimetype"}`. The shell before the relay then asks it for each one, as
+//! buche would, and declares the library with them inline once their hashes
+//! are checked (router.rs: `Relayed`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

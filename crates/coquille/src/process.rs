@@ -280,14 +280,17 @@ impl Control {
             Ok(declaration) => self
                 .shared
                 .emit(merged(declaration, json!({ "from": from, "to": protocol::TERM }))),
-            Err(err) => {
-                let error = merged(
-                    protocol::error(&err),
-                    json!({ "from": from, "error_type": "library", "traceback": [] }),
-                );
-                self.shared.emit(error);
-            }
+            Err(err) => self.library_error(&err, from),
         }
+    }
+
+    /// A library that could not be declared: why, shown with what declared it (`from`).
+    pub(crate) fn library_error(&self, err: &anyhow::Error, from: Value) {
+        let error = merged(
+            protocol::error(err),
+            json!({ "from": from, "error_type": "library", "traceback": [] }),
+        );
+        self.shared.emit(error);
     }
 }
 

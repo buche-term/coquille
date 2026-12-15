@@ -622,11 +622,34 @@ impl Shell {
                 }
             }
             Err(err) => {
+                // (Not ours: one the process whose ui that scope is under put in its state, which
+                // it serves itself (a shell beyond a relay that gave it no salt)? Asked of it, for
+                // its part of the scope (blob.rs).)
+                let error = match self.relay_for(scope).filter(|(router, _)| !relayed && router.serves(&hash)) {
+                    Some((router, rest)) => {
+                        let ours = blobs.relaying(&router, &req, &hash);
+                        let want = json!({ "type": "want", "hash": hash, "range": [start, end], "req": ours, "scope": rest });
+                        if router.tell(&want) {
+                            return;
+                        }
+                        blobs.relay_answered(&ours, &router);
+                        "its process isn't listening on its channel".to_owned()
+                    }
+                    None => err.to_string(),
+                };
                 let mut f = serde_json::Map::new();
-                f.insert("error".into(), json!(err.to_string()));
+                f.insert("error".into(), json!(error));
                 self.emit(answer(f));
             }
         }
+    }
+
+    /// The process whose ui `scope` is, or is under (`<id>:ui`, `<id>:ui/rest`), and the rest.
+    fn relay_for(&self, scope: &str) -> Option<(Rc<Router>, String)> {
+        let (head, rest) = scope.split_once('/').unwrap_or((scope, ""));
+        let id = head.strip_suffix(":ui")?; // (as process.rs scopes them)
+        let router = self.processes.borrow().get(id)?.router()?;
+        Some((router, rest.to_owned()))
     }
 
     // The daemons
